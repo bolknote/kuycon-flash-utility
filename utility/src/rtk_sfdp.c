@@ -13,7 +13,8 @@ static int read_range(RtkSfdpReadPair read_pair, void *context, uint32_t address
     return 0;
 }
 
-static void parse_sfdp_param_header(const uint8_t ph[8], RtkSfdpTable *t) {
+bool rtk_sfdp_parse_table_header(const uint8_t ph[8], RtkSfdpTable *t) {
+    if (!ph || !t) return false;
     memset(t, 0, sizeof(*t));
     memcpy(t->raw_header, ph, sizeof(t->raw_header));
     t->id_lsb = ph[0];
@@ -22,6 +23,7 @@ static void parse_sfdp_param_header(const uint8_t ph[8], RtkSfdpTable *t) {
     t->dwords = ph[3];
     t->offset = (uint32_t)ph[4] | ((uint32_t)ph[5] << 8) | ((uint32_t)ph[6] << 16);
     t->id_msb = ph[7];
+    return (size_t)t->dwords * 4u <= 0x1000000u - t->offset;
 }
 
 int rtk_flash_parse_sfdp(const uint8_t header[16], const uint8_t *bfpt,
@@ -36,7 +38,7 @@ int rtk_flash_parse_sfdp(const uint8_t header[16], const uint8_t *bfpt,
     out->minor_rev = header[4];
     out->major_rev = header[5];
     out->header_count = (uint16_t)(header[6] + 1u);
-    parse_sfdp_param_header(header + 8, &out->tables[0]);
+    if (!rtk_sfdp_parse_table_header(header + 8, &out->tables[0])) return -1;
     out->table_count = 1;
     if (header[8] == 0x00 && header[15] == 0xff) {
         out->bfpt_minor = out->tables[0].minor_rev;
@@ -55,8 +57,6 @@ int rtk_flash_parse_sfdp(const uint8_t header[16], const uint8_t *bfpt,
         if (bfpt_len >= 4) {
             out->dword1_4k_uniform = (bfpt[0] & 0x03u) == 0x01u;
             out->dword1_4k_opcode = bfpt[1];
-            if (out->dword1_4k_uniform && out->dword1_4k_opcode == 0x20u)
-                out->erase_4k_20_confirmed = true;
         }
         if (bfpt_len >= 8) {
             uint32_t dw2 = (uint32_t)bfpt[4] | ((uint32_t)bfpt[5] << 8) |
@@ -71,16 +71,24 @@ int rtk_flash_parse_sfdp(const uint8_t header[16], const uint8_t *bfpt,
             }
         }
         if (bfpt_len >= 36) {
+            bool has_4k_20 = false;
+            bool conflict_20 = false;
             for (size_t i = 0; i < 4; ++i) {
                 uint8_t size_exp = bfpt[28 + 2 * i];
                 uint8_t opcode = bfpt[29 + 2 * i];
                 if (size_exp > 0 && size_exp < 32 && opcode != 0x00 && opcode != 0xff) {
                     uint32_t sz = UINT32_C(1) << size_exp;
                     out->erase_types[out->erase_type_count++] = (RtkSfdpEraseType){opcode, sz};
-                    if (sz == 4096u && opcode == 0x20u)
-                        out->erase_4k_20_confirmed = true;
+                    if (opcode == 0x20u) {
+                        if (sz == 4096u) has_4k_20 = true;
+                        else conflict_20 = true;
+                    }
                 }
             }
+            if (out->major_rev == 1 && out->bfpt_major == 1 && out->bfpt_dwords >= 9 &&
+                out->dword1_4k_uniform && out->dword1_4k_opcode == 0x20u &&
+                has_4k_20 && !conflict_20)
+                out->erase_4k_20_confirmed = true;
         }
     }
     return 0;
@@ -100,10 +108,9 @@ int rtk_sfdp_read(RtkSfdpReadPair read_pair, void *context, RtkSfdpInfo *out) {
         if (i) {
             uint8_t ph[8];
             if (read_range(read_pair, context, (uint32_t)(8u + 8u*i), ph, sizeof(ph))) return -1;
-            parse_sfdp_param_header(ph, t);
+            if (!rtk_sfdp_parse_table_header(ph, t)) return -1;
         }
         size_t length = (size_t)t->dwords * 4u;
-        if (length > 0x1000000u - t->offset) return -1;
         if (length > sizeof(t->raw_data)) length = sizeof(t->raw_data);
         uint8_t data[sizeof(t->raw_data)];
         if (length && read_range(read_pair, context, t->offset, data, length)) return -1;
@@ -120,16 +127,8 @@ int rtk_sfdp_read(RtkSfdpReadPair read_pair, void *context, RtkSfdpInfo *out) {
 
 /* A type in the erase list alone does not establish uniform coverage. */
 uint32_t rtk_sfdp_uniform_erase20(const RtkSfdpInfo *s, uint32_t capacity) {
-    if (!s || !s->supported || s->major_rev != 1 || s->bfpt_major != 1 || s->bfpt_dwords < 9 ||
-        s->raw_bfpt_len < 36 || !capacity || s->density_bytes != capacity ||
-        !s->dword1_4k_uniform || s->dword1_4k_opcode != 0x20)
+    if (!s || !s->supported || !s->erase_4k_20_confirmed ||
+        !capacity || s->density_bytes != capacity)
         return 0;
-    bool found = false;
-    for (size_t i = 0; i < s->erase_type_count; ++i) {
-        if (s->erase_types[i].opcode == 0x20) {
-            if (s->erase_types[i].size_bytes != 4096u) return 0;
-            found = true;
-        }
-    }
-    return found ? 4096u : 0u;
+    return 4096u;
 }

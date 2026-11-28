@@ -20,22 +20,22 @@ $(BUILD)/rtk_read.o: src/rtk_read.c src/rtk_read.h src/rtk_sfdp.h | $(BUILD)
 $(BUILD)/rtk_flash.o: src/rtk_flash.c src/rtk_flash.h src/rtk_sfdp.h | $(BUILD)
 	$(CC) $(CFLAGS) -c src/rtk_flash.c -o $@
 
-$(BUILD)/g32x-dump: src/main.m src/host_safety.h src/sfdp_report.h src/rtk_read.h $(BUILD)/rtk_read.o $(BUILD)/rtk_sfdp.o
+$(BUILD)/g32x-dump: src/main.m src/ioav_host.h src/host_safety.h src/sfdp_report.h src/rtk_read.h $(BUILD)/rtk_read.o $(BUILD)/rtk_sfdp.o
 	$(CC) $(CFLAGS) $(FRAMEWORKS) src/main.m $(BUILD)/rtk_read.o $(BUILD)/rtk_sfdp.o -o $@
 
-$(BUILD)/g32x-flash: src/flash_main.m src/host_safety.h src/sfdp_report.h src/rtk_flash.h $(BUILD)/rtk_flash.o $(BUILD)/rtk_sfdp.o
+$(BUILD)/g32x-flash: src/flash_main.m src/ioav_host.h src/host_safety.h src/sfdp_report.h src/rtk_flash.h $(BUILD)/rtk_flash.o $(BUILD)/rtk_sfdp.o
 	$(CC) $(CFLAGS) $(FRAMEWORKS) src/flash_main.m $(BUILD)/rtk_flash.o $(BUILD)/rtk_sfdp.o -o $@
 
 $(BUILD)/test_core: tests/test_core.c tests/utest.h src/rtk_read.c src/rtk_read.h src/rtk_sfdp.h src/rtk_sfdp.c | $(BUILD)
 	$(CC) $(CFLAGS) $(SANFLAGS) -Isrc -Itests tests/test_core.c src/rtk_sfdp.c -o $@
 
-$(BUILD)/test_main: tests/test_main.m tests/g32x_sfdp_fixture.h src/host_safety.h src/sfdp_report.h tests/utest.h src/main.m src/rtk_read.c src/rtk_read.h src/rtk_sfdp.h src/rtk_sfdp.c | $(BUILD)
+$(BUILD)/test_main: tests/test_main.m tests/g32x_sfdp_fixture.h src/ioav_host.h src/host_safety.h src/sfdp_report.h tests/utest.h src/main.m src/rtk_read.c src/rtk_read.h src/rtk_sfdp.h src/rtk_sfdp.c | $(BUILD)
 	$(CC) $(CFLAGS) $(SANFLAGS) $(FRAMEWORKS) -DG32X_TESTING -Isrc -Itests tests/test_main.m src/rtk_read.c src/rtk_sfdp.c -o $@
 
-$(BUILD)/test_flash: tests/test_flash.c tests/utest.h src/rtk_flash.c src/rtk_flash.h src/rtk_sfdp.h src/rtk_sfdp.c | $(BUILD)
+$(BUILD)/test_flash: tests/test_flash.c tests/utest.h tests/g32x_sfdp_fixture.h src/rtk_flash.c src/rtk_flash.h src/rtk_sfdp.h src/rtk_sfdp.c | $(BUILD)
 	$(CC) $(CFLAGS) $(SANFLAGS) -Isrc -Itests tests/test_flash.c src/rtk_sfdp.c -o $@
 
-$(BUILD)/test_flash_main: tests/test_flash_main.m tests/g32x_sfdp_fixture.h src/host_safety.h src/sfdp_report.h tests/utest.h src/flash_main.m src/rtk_flash.c src/rtk_flash.h src/rtk_sfdp.h src/rtk_sfdp.c | $(BUILD)
+$(BUILD)/test_flash_main: tests/test_flash_main.m tests/g32x_sfdp_fixture.h src/ioav_host.h src/host_safety.h src/sfdp_report.h tests/utest.h src/flash_main.m src/rtk_flash.c src/rtk_flash.h src/rtk_sfdp.h src/rtk_sfdp.c | $(BUILD)
 	$(CC) $(CFLAGS) $(SANFLAGS) $(FRAMEWORKS) -DG32X_TESTING -Isrc -Itests tests/test_flash_main.m src/rtk_flash.c src/rtk_sfdp.c -o $@
 
 test: $(BUILD)/g32x-dump $(BUILD)/g32x-flash $(BUILD)/test_core $(BUILD)/test_main $(BUILD)/test_flash $(BUILD)/test_flash_main
@@ -60,7 +60,8 @@ coverage: $(BUILD)/g32x-dump $(BUILD)/g32x-flash
 	xcrun llvm-cov report $(BUILD)/cov/test_core -object $(BUILD)/cov/test_main \
 		-object $(BUILD)/cov/test_flash -object $(BUILD)/cov/test_flash_main \
 		-instr-profile=$(BUILD)/cov/merged.profdata \
-		src/rtk_read.c src/rtk_sfdp.c src/main.m src/rtk_flash.c src/flash_main.m src/host_safety.h
+		src/rtk_read.c src/rtk_sfdp.c src/main.m src/rtk_flash.c src/flash_main.m \
+		src/host_safety.h src/sfdp_report.h src/ioav_host.h
 
 clean:
 	rm -rf $(BUILD)

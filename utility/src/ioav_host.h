@@ -1,0 +1,418 @@
+#ifndef G32X_IOAV_HOST_H
+#define G32X_IOAV_HOST_H
+
+#import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "host_safety.h"
+#include "sfdp_report.h"
+
+#define G32X_ISP_ADDRESS 0x4au
+
+typedef CFTypeRef (*AVCreate)(CFAllocatorRef, io_service_t);
+typedef IOReturn (*AVEdid)(CFTypeRef, CFDataRef *);
+typedef IOReturn (*AVRead)(CFTypeRef, uint32_t, uint32_t, void *, uint32_t);
+typedef IOReturn (*AVWrite)(CFTypeRef, uint32_t, uint32_t, void *, uint32_t);
+
+#ifndef G32X_TESTING
+static AVCreate av_create;
+static AVEdid av_edid;
+#endif
+static AVRead av_read;
+static AVWrite av_write;
+static volatile sig_atomic_t interrupted;
+
+#ifdef G32X_TESTING
+static bool (*test_load_api_fn)(void);
+static NSArray<NSDictionary *> *(*test_displays_fn)(void);
+static CFTypeRef (*test_open_display_fn)(NSDictionary *);
+static uint64_t (*test_now_ms_fn)(void *);
+static void (*test_sleep_ms_fn)(void *, unsigned);
+static void (*test_usleep_fn)(useconds_t);
+static IOReturn (*test_pm_create_fn)(CFStringRef, IOPMAssertionLevel, CFStringRef, IOPMAssertionID *);
+static IOReturn (*test_pm_release_fn)(IOPMAssertionID);
+static int (*test_renamex_np_fn)(const char *, const char *, unsigned int);
+static int (*test_link_fn)(const char *, const char *);
+static int (*test_unlink_fn)(const char *);
+static bool test_skip_sigaction;
+#endif
+
+static void stop_signal(int sig) { (void)sig; interrupted = 1; }
+
+static uint64_t milliseconds(void *context) {
+#ifdef G32X_TESTING
+    if (test_now_ms_fn) return test_now_ms_fn(context);
+#endif
+    (void)context;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+}
+
+static void sleep_ms(void *context, unsigned ms) {
+#ifdef G32X_TESTING
+    if (test_sleep_ms_fn) { test_sleep_ms_fn(context, ms); return; }
+#endif
+    (void)context;
+    struct timespec t = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000};
+    while (nanosleep(&t, &t) && errno == EINTR) {}
+}
+
+static void delay_micros(useconds_t us) {
+#ifdef G32X_TESTING
+    if (test_usleep_fn) { test_usleep_fn(us); return; }
+#endif
+    usleep(us);
+}
+
+static IOReturn pm_create_assertion(CFStringRef type, IOPMAssertionLevel level,
+                                    CFStringRef name, IOPMAssertionID *out_id) {
+#ifdef G32X_TESTING
+    if (test_pm_create_fn) return test_pm_create_fn(type, level, name, out_id);
+#endif
+    return IOPMAssertionCreateWithName(type, level, name, out_id);
+}
+
+static IOReturn pm_release_assertion(IOPMAssertionID assertion_id) {
+#ifdef G32X_TESTING
+    if (test_pm_release_fn) return test_pm_release_fn(assertion_id);
+#endif
+    return IOPMAssertionRelease(assertion_id);
+}
+
+static bool was_cancelled(void *context) { (void)context; return interrupted != 0; }
+
+static NSString *sha_data(NSData *data) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    return hex_data(digest, sizeof(digest));
+}
+
+static NSString *utc_now(void) {
+    NSISO8601DateFormatter *format = [NSISO8601DateFormatter new];
+    return [format stringFromDate:[NSDate date]];
+}
+
+static int write_all(int fd, const void *buffer, size_t length) {
+    const uint8_t *p = buffer;
+    while (length) {
+        ssize_t n = write(fd, p, length);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        p += n;
+        length -= (size_t)n;
+    }
+    return 0;
+}
+
+static int reserve_file(NSString *path) {
+    return open(path.fileSystemRepresentation, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+}
+
+static void close_partial_file(int fd, NSString *path) {
+    if (fd < 0) return;
+    struct stat opened, named;
+    if (fstat(fd, &opened) == 0 && opened.st_size == 0) {
+        const char *name = path.fileSystemRepresentation;
+        if (lstat(name, &named) == 0 && named.st_dev == opened.st_dev &&
+            named.st_ino == opened.st_ino && named.st_size == 0)
+            unlink(name);
+    } else {
+        fsync(fd);
+    }
+    close(fd);
+}
+
+static bool valid_file_arg(NSString *raw) {
+    if (!raw || raw.length == 0 || [raw hasSuffix:@"/"]) return false;
+    if ([raw isEqualToString:@"~"] || [raw hasPrefix:@"~/"]) return false;
+    NSString *base = raw.lastPathComponent;
+    return ![base isEqualToString:@"."] && ![base isEqualToString:@".."] && ![base isEqualToString:@"/"];
+}
+
+static bool parse_u64(const char *text, bool allow_hex, unsigned long long *out) {
+    if (!text || text[0] < '0' || text[0] > '9') return false;
+    int base = 10;
+    if (allow_hex && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        if (!text[2]) return false;
+        base = 16;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(text, &end, base);
+    if (errno || !end || *end) return false;
+    *out = v;
+    return true;
+}
+
+static int publish_file(NSString *partial, NSString *output, NSMutableDictionary *report) {
+    const char *src = partial.fileSystemRepresentation;
+    const char *dst = output.fileSystemRepresentation;
+    int r;
+#ifdef G32X_TESTING
+    r = test_renamex_np_fn ? test_renamex_np_fn(src, dst, RENAME_EXCL) : renamex_np(src, dst, RENAME_EXCL);
+#else
+    r = renamex_np(src, dst, RENAME_EXCL);
+#endif
+    if (r == 0) return 0;
+    if (errno != ENOTSUP && errno != EINVAL) return -1;
+#ifdef G32X_TESTING
+    r = test_link_fn ? test_link_fn(src, dst) : link(src, dst);
+#else
+    r = link(src, dst);
+#endif
+    if (r != 0) return -1;
+#ifdef G32X_TESTING
+    r = test_unlink_fn ? test_unlink_fn(src) : unlink(src);
+#else
+    r = unlink(src);
+#endif
+    if (r != 0) report[@"partial_alias_remains"] = @YES;
+    return 0;
+}
+
+static bool load_api(void) {
+#ifdef G32X_TESTING
+    return test_load_api_fn && test_load_api_fn();
+#else
+    void *handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
+    if (!handle) return false;
+    av_create = (AVCreate)dlsym(handle, "IOAVServiceCreateWithService");
+    av_edid = (AVEdid)dlsym(handle, "IOAVServiceCopyEDID");
+    av_read = (AVRead)dlsym(handle, "IOAVServiceReadI2C");
+    av_write = (AVWrite)dlsym(handle, "IOAVServiceWriteI2C");
+    return av_create && av_edid && av_read && av_write;
+#endif
+}
+
+static NSDictionary *describe_edid(NSData *data) {
+    const uint8_t *p = data.bytes;
+    const uint8_t magic[] = {0, 255, 255, 255, 255, 255, 255, 0};
+    bool valid = data.length >= 128 && data.length % 128 == 0 && !memcmp(p, magic, 8);
+    if (valid) {
+        if (data.length < (size_t)(p[126] + 1) * 128) valid = false;
+        for (size_t off = 0; off < data.length; off += 128) {
+            unsigned sum = 0;
+            for (size_t j = 0; j < 128; ++j) sum += p[off + j];
+            if ((sum & 255) != 0) valid = false;
+        }
+    }
+    NSMutableDictionary *d = [@{@"edid_valid": @(valid), @"edid_bytes": @(data.length),
+                                @"edid_sha256": sha_data(data)} mutableCopy];
+    if (data.length >= 128) {
+        unsigned vendor = (p[8] << 8) | p[9];
+        char manufacturer[] = {(char)('A' - 1 + ((vendor >> 10) & 31)),
+                               (char)('A' - 1 + ((vendor >> 5) & 31)),
+                               (char)('A' - 1 + (vendor & 31)), 0};
+        d[@"manufacturer"] = [NSString stringWithUTF8String:manufacturer];
+        d[@"product_id"] = @(p[10] | (p[11] << 8));
+        for (size_t off = 54; off + 18 <= 126; off += 18) {
+            if (!p[off] && !p[off + 1] && !p[off + 2] && p[off + 3] == 0xfc && !p[off + 4]) {
+                size_t len = 13;
+                for (size_t k = 0; k < 13; ++k) {
+                    if (p[off + 5 + k] == '\n' || p[off + 5 + k] == '\0') { len = k; break; }
+                }
+                NSString *name = [[NSString alloc] initWithBytes:p + off + 5 length:len encoding:NSASCIIStringEncoding];
+                if (name) d[@"name"] = [name stringByTrimmingCharactersInSet:
+                                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            }
+        }
+    }
+    return d;
+}
+
+static NSArray<NSDictionary *> *displays(void) {
+#ifdef G32X_TESTING
+    return test_displays_fn ? test_displays_fn() : @[];
+#else
+    NSMutableArray *result = [NSMutableArray new];
+    io_iterator_t iterator = IO_OBJECT_NULL;
+    kern_return_t r = IOServiceGetMatchingServices(kIOMainPortDefault,
+                            IOServiceMatching("DCPAVServiceProxy"), &iterator);
+    if (r) return result;
+    io_service_t object;
+    while ((object = IOIteratorNext(iterator))) {
+        CFTypeRef location = IORegistryEntryCreateCFProperty(object, CFSTR("Location"), kCFAllocatorDefault, 0);
+        bool external = location && CFGetTypeID(location) == CFStringGetTypeID() &&
+                        CFEqual(location, CFSTR("External"));
+        if (location) CFRelease(location);
+        if (external) {
+            uint64_t rid = 0;
+            if (IORegistryEntryGetRegistryEntryID(object, &rid) == KERN_SUCCESS && rid != 0) {
+                CFTypeRef av = av_create(kCFAllocatorDefault, object);
+                CFDataRef edid = NULL;
+                IOReturn status = av ? av_edid(av, &edid) : kIOReturnNotOpen;
+                NSMutableDictionary *info = [@{@"service_id": [NSString stringWithFormat:@"0x%llx", (unsigned long long)rid],
+                                               @"registry_id": @(rid), @"ioav_openable": (av != NULL ? @YES : @NO),
+                                               @"edid_status": [NSString stringWithFormat:@"0x%08x", status]} mutableCopy];
+                io_string_t registry_path;
+                if (IORegistryEntryGetPath(object, kIOServicePlane, registry_path) == KERN_SUCCESS)
+                    info[@"registry_path"] = [NSString stringWithUTF8String:registry_path];
+                if (!status && edid && CFGetTypeID(edid) == CFDataGetTypeID())
+                    [info addEntriesFromDictionary:describe_edid((__bridge NSData *)edid)];
+                if (edid) CFRelease(edid);
+                if (av) CFRelease(av);
+                [result addObject:info];
+            }
+        }
+        IOObjectRelease(object);
+    }
+    IOObjectRelease(iterator);
+    return result;
+#endif
+}
+
+static CFTypeRef open_display(NSDictionary *display) {
+#ifdef G32X_TESTING
+    return test_open_display_fn ? test_open_display_fn(display) : NULL;
+#else
+    io_service_t object = IOServiceGetMatchingService(kIOMainPortDefault,
+                                  IORegistryEntryIDMatching([display[@"registry_id"] unsignedLongLongValue]));
+    if (!object) return NULL;
+    CFTypeRef av = av_create(kCFAllocatorDefault, object);
+    IOObjectRelease(object);
+    if (!av) return NULL;
+    /* Recheck identity on the actual connection that will be used, including
+     * hot unplug/replug between list and open. Never fall back to another port. */
+    CFDataRef edid = NULL;
+    IOReturn status = av_edid(av, &edid);
+    bool matches = !status && edid && CFGetTypeID(edid) == CFDataGetTypeID() &&
+        [sha_data((__bridge NSData *)edid) isEqualToString:display[@"edid_sha256"]];
+    if (edid) CFRelease(edid);
+    if (!matches) { CFRelease(av); return NULL; }
+    return av;
+#endif
+}
+
+typedef struct {
+    CFTypeRef service;
+    CFDictionaryRef identity;
+    int registry_lock_fd;
+    int legacy_lock_fd;
+    uint64_t locked_registry_id;
+    useconds_t delay_us;
+    FILE *trace;
+    uint64_t reads, writes, read_bytes, written_bytes;
+    unsigned service_reopens;
+    bool reset_started;
+    char last_error[256];
+} Native;
+
+/* Version 0.1 locks the decimal registry ID. A reset may give the same
+ * connector a new ID, so acquire its lock before opening the replacement. */
+static bool open_locked_display(Native *n, NSDictionary *display) {
+    NSNumber *registry_id = display[@"registry_id"];
+    if (!registry_id) return false;
+    bool reuse_lock = n->registry_lock_fd >= 0 && n->locked_registry_id == registry_id.unsignedLongLongValue;
+    int fd = reuse_lock ? n->registry_lock_fd : acquire_display_lock(registry_id.stringValue);
+    if (fd < 0) return false;
+    int legacy = reuse_lock ? n->legacy_lock_fd : acquire_legacy_lock(registry_id.stringValue);
+    if (legacy < 0) { if (!reuse_lock) close(fd); return false; }
+    CFTypeRef service = open_display(display);
+    if (!service) {
+        if (!reuse_lock) { close(legacy); close(fd); }
+        return false;
+    }
+    if (n->service) CFRelease(n->service);
+    if (!reuse_lock && n->registry_lock_fd >= 0) { close(n->legacy_lock_fd); close(n->registry_lock_fd); }
+    n->legacy_lock_fd = legacy;
+    n->service = service;
+    n->registry_lock_fd = fd;
+    n->locked_registry_id = registry_id.unsignedLongLongValue;
+    return true;
+}
+
+static bool reconnect_after_reset(Native *n) {
+    NSDictionary *ident = (__bridge NSDictionary *)n->identity;
+    NSString *path = ident[@"registry_path"];
+    NSString *hash = ident[@"edid_sha256"];
+    if (!path || !hash) return false;
+    NSMutableArray *matches = [NSMutableArray new];
+    for (NSDictionary *candidate in displays()) {
+        if ([candidate[@"registry_path"] isEqualToString:path] &&
+            [candidate[@"edid_sha256"] isEqualToString:hash]) [matches addObject:candidate];
+    }
+    if (matches.count != 1 || !open_locked_display(n, matches[0])) return false;
+    ++n->service_reopens;
+    if (n->trace) {
+        fputs("{\"event\":\"reopened_same_connector_and_edid_after_reset\"}\n", n->trace);
+        fflush(n->trace);
+    }
+    return true;
+}
+
+static void trace_io(Native *n, const char *op, uint8_t reg, const uint8_t *data,
+                     size_t length, IOReturn status) {
+    if (!n->trace) return;
+    fprintf(n->trace, "{\"ms\":%llu,\"op\":\"%s\",\"address\":74,\"register\":%u,\"length\":%zu,\"status\":\"0x%08x\",\"prefix\":\"",
+            (unsigned long long)milliseconds(NULL), op, reg, length, status);
+    size_t show = length < 16 ? length : 16;
+    for (size_t i = 0; i < show; ++i) fprintf(n->trace, "%02x", data[i]);
+    fputs("\"}\n", n->trace);
+    fflush(n->trace);
+}
+
+static int native_read(void *context, uint8_t reg, uint8_t *data, size_t length) {
+    Native *n = context;
+    if (n->delay_us) delay_micros(n->delay_us);
+    memset(data, 0xa5, length);
+    IOReturn r = av_read(n->service, G32X_ISP_ADDRESS, reg, data, (uint32_t)length);
+    ++n->reads;
+    trace_io(n, "read", reg, data, length, r);
+    /* EE reset invalidates the Mach port on this G32X/macOS combination. Only
+     * recovery status reads may reconnect, and only to the exact same connector
+     * path AND EDID. Never retry a FIFO read with an uncertain cursor. */
+    if (r && reg == 0x6f && n->reset_started && reconnect_after_reset(n)) {
+        memset(data, 0xa5, length);
+        r = av_read(n->service, G32X_ISP_ADDRESS, reg, data, (uint32_t)length);
+        ++n->reads;
+        trace_io(n, "read", reg, data, length, r);
+    }
+    if (!r) n->read_bytes += length;
+    if (r) snprintf(n->last_error, sizeof(n->last_error),
+                    "IOAVServiceReadI2C(4A,%02X,%zu): 0x%08x", reg, length, r);
+    return r ? -1 : 0;
+}
+
+static int native_write(void *context, uint8_t reg, uint8_t value) {
+    Native *n = context;
+    if (n->delay_us) delay_micros(n->delay_us);
+    if (reg == 0xee) n->reset_started = true;
+    IOReturn r = av_write(n->service, G32X_ISP_ADDRESS, reg, &value, 1);
+    ++n->writes;
+    trace_io(n, "write", reg, &value, 1, r);
+    if (!r) n->written_bytes += 1;
+    if (r) snprintf(n->last_error, sizeof(n->last_error),
+                    "IOAVServiceWriteI2C(4A,%02X,%02X): 0x%08x", reg, value, r);
+    return r ? -1 : 0;
+}
+
+#ifdef G32X_ALLOW_FIFO_WRITE
+static int native_write_bytes(void *context, uint8_t reg, const uint8_t *data, size_t length) {
+    Native *n = context;
+    if (n->delay_us) delay_micros(n->delay_us);
+    uint8_t copy[256];
+    if (length == 0 || length > sizeof(copy)) return -1;
+    memcpy(copy, data, length);
+    IOReturn r = av_write(n->service, G32X_ISP_ADDRESS, reg, copy, (uint32_t)length);
+    ++n->writes;
+    trace_io(n, "write_block", reg, copy, length, r);
+    if (!r) n->written_bytes += length;
+    if (r) snprintf(n->last_error, sizeof(n->last_error),
+                    "IOAVServiceWriteI2C(4A,%02X,%zu): 0x%08x", reg, length, r);
+    return r ? -1 : 0;
+}
+#endif
+
+#endif

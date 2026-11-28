@@ -517,6 +517,7 @@ UTEST(flash_backup, implausible_reads_never_publish_or_erase) {
         UT_ASSERT_EQ_INT(run_flash_quiet(@[@"flash", @"--image", fw, @"--backup", bak,
                    @"--chip-model", @"MX25L1605D", @"--confirm-flash"]), 5);
         UT_ASSERT(![[NSFileManager defaultManager] fileExistsAtPath:bak]);
+        UT_ASSERT(![[NSFileManager defaultManager] fileExistsAtPath:[bak stringByAppendingString:@".partial"]]);
         UT_ASSERT(![load_json([bak stringByAppendingString:@".flash.json"])[@"backup_verified"] boolValue]);
         UT_ASSERT_EQ_U64(fenv.erases, 0);
         UT_ASSERT_EQ_HEX(fenv.sr1, 0xbc);

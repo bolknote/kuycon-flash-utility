@@ -34,7 +34,7 @@ The tool compares byte and block reads of the first 256 bytes, reads the full ca
   G32X-backup.bin       Verified main flash address space, including settings and calibration
   G32X-backup.bin.json  Chip ID, capacity, hashes, verification, SFDP tables when readable, and ISP exit status
 
-Output files use mode 0600. Existing files are never overwritten. Until verification succeeds, the backup uses the .partial suffix. On cancellation, failure or missing markers, the partial data remains available for inspection and the JSON report records the reason. The image excludes separate OTP areas and status registers.
+Output files use mode 0600. Existing files are never overwritten. Until verification succeeds, the backup uses the .partial suffix. On cancellation, failure or missing markers, the tool keeps every byte it wrote and removes an empty .partial file. The JSON report records the reason when it can be written. The image excludes separate OTP areas and status registers.
 
 Choose distinct names for the dump, partial file, report and trace. Publication requires an exclusive rename or a hard link on the destination volume. When neither operation is supported, the verified data stays in the .partial file and the tool exits with status 6.
 
@@ -95,11 +95,11 @@ Plan from existing files without opening a display connection.
 
   ./g32x-flash plan candidate.bin --from-dump backup.bin
 
-The planner checks the hash and capacity in the adjacent backup report, then decodes the saved SFDP. For an older backup, supply its monitor's status report with --status-report status.json. This input is available only for offline planning. The planner checks the EDID hash and JEDEC ID against the backup report when present. A bare dump with no geometry information still gets 4 KiB and 64 KiB estimates.
+The planner checks the hash and capacity in the adjacent backup report, then decodes the saved SFDP. For an older backup, supply its monitor's status report with --status-report status.json. This input is available only for offline planning. The planner checks the EDID hash and JEDEC ID against the backup report when present. It validates both captures, compares their shared SFDP bytes and uses the more complete capture. An invalid parameter table or conflicting bytes stop the plan. A bare dump with no geometry information still gets 4 KiB and 64 KiB estimates.
 
 The default plan preserves settings bank 1A. sectors_changed counts differing logical 4 KiB sectors after preservation. When the physical geometry is known, erase_offsets lists byte offsets, erase_unit_bytes gives the size of each unit and erase_bytes_planned is the total for the forward write. Use --overwrite-settings to include bank 1A.
 
-Before changing the array, the writer compares two full live reads, checks G32X firmware markers, reads back the published backup and reconfirms the chip profile. It updates whole changed erase units, verifies the full merged image and restores the saved protection settings.
+Before changing the array, the writer compares two full live reads, checks G32X firmware markers, reads back the published backup and reconfirms the chip profile. It updates whole changed erase units, verifies the full merged image and restores the saved protection settings. The supported Winbond and GigaDevice profiles use volatile status writes for the temporary unlock. After an interruption, the writer waits for the flash to finish its current operation before restoring protection or checking chip identity for rollback. If protection cannot be verified, it keeps the controller in ISP.
 
 On cancellation or a write/verification error, the writer attempts one rollback of all potentially touched erase units from the verified backup and compares the entire chip with that backup. A controller restart requires a verified image and verified protection. If verification still fails, keep the device powered and retain the backup and JSON report for service recovery. Both tools consult shared per-connector and per-EDID pending-update files before a new session can reset the device. The report lists any retained recovery guards. Older utility releases do not honor these guards. Power loss, a host restart or an external updater can bypass host-side coordination.
 

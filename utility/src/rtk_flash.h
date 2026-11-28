@@ -30,12 +30,19 @@ typedef struct {
     bool (*cancelled)(void *);
 } RtkFlashIO;
 
+typedef enum {
+    RTK_SFDP_OPTIONAL = 0,
+    RTK_SFDP_ABSENT,
+    RTK_SFDP_REQUIRED
+} RtkSfdpMode;
+
 typedef struct {
     const char *model;
     uint8_t jedec[3];
     uint32_t erase_size;
     uint8_t sr1_mask;
     bool has_sr2, has_sr3;
+    RtkSfdpMode sfdp_mode;
 } RtkFlashProfile;
 
 typedef struct {

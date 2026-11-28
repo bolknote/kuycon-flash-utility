@@ -58,7 +58,6 @@ static int write_checked(RtkFlashSession *s, uint8_t reg, uint8_t value) {
                          (value == 0x68 || value == 0x69 ||
                           value == 0x70 || value == 0x71 ||
                           value == 0x78 || value == 0x79 || value == 0x5a || value == 0x5b ||
-                          value == 0x60 || value == 0x61 ||
                           value == 0x20 || value == 0x21 ||
                           value == 0xb8 || value == 0xb9))
                     allowed = true;
@@ -77,7 +76,8 @@ static int write_checked(RtkFlashSession *s, uint8_t reg, uint8_t value) {
                 allowed = s->write_enabled && value == 0x06;
                 break;
             case 0x63:
-                allowed = s->write_enabled && (value == 0x06 || value == 0x50);
+                allowed = s->write_enabled && s->chip.profile && value == s->chip.ewsr_opcode &&
+                          (value == 0x06 || value == 0x50);
                 break;
             case 0x64:
             case 0x65:
@@ -116,7 +116,7 @@ static int write_checked(RtkFlashSession *s, uint8_t reg, uint8_t value) {
         switch (reg) {
             case 0x60:
                 allowed = value == 0x42 || value == 0x43 || value == 0x68 || value == 0x69 ||
-                          value == 0x70 || value == 0x71 || value == 0x60 || value == 0x61 ||
+                          value == 0x70 || value == 0x71 ||
                           value == 0x20 || value == 0x21 || value == 0x78 || value == 0x79 ||
                           value == 0x5a || value == 0x5b;
                 break;
@@ -202,6 +202,26 @@ static int spi_read_sr(RtkFlashSession *s, uint8_t opcode, uint8_t *out) {
     return s->cleaning_up ? read_reg_nocancel(s, 0x67, out) : read_reg(s, 0x67, out);
 }
 
+static int spi_wait_flash_ready(RtkFlashSession *s, unsigned timeout_ms) {
+    uint64_t start = s->io.now_ms(s->io.context);
+    for (;;) {
+        uint8_t sr1 = 0xff;
+        if (spi_read_sr(s, 0x05, &sr1)) return -1;
+        if (sr1 == 0xff)
+            return fail(s, "Status register returned FF while waiting for flash ready.");
+        if ((sr1 & 0x01u) == 0) return 0;
+        if (s->io.now_ms(s->io.context) - start >= timeout_ms)
+            return fail(s, "Timeout waiting for flash WIP to clear (SR1=%02X).", sr1);
+        s->io.sleep_ms(s->io.context, 5);
+    }
+}
+
+/* A lost acknowledgement can leave either the controller or the NOR busy. */
+static int wait_for_flash_idle(RtkFlashSession *s) {
+    if (wait_bits(s, 0x60, 1, 0, 10000) || wait_bits(s, 0x6f, 0x20, 0, 5000)) return -1;
+    return spi_wait_flash_ready(s, 10000);
+}
+
 static int spi_write_sr1(RtkFlashSession *s, uint8_t opcode, uint8_t val) {
     if (set_wp_gate(s, 1)) return -1;
     int rc = 0;
@@ -210,7 +230,8 @@ static int spi_write_sr1(RtkFlashSession *s, uint8_t opcode, uint8_t val) {
         wait_bits(s, 0x60, 0x01, 0x00, 3000) || write_checked(s, 0x61, 0xff))
         rc = -1;
     int wp_rc = set_wp_gate(s, 0);
-    return (rc || wp_rc) ? -1 : 0;
+    if (rc || wp_rc) return -1;
+    return spi_wait_flash_ready(s, 1000);
 }
 
 static int spi_write_sr1_sr2(RtkFlashSession *s, uint8_t sr1, uint8_t sr2) {
@@ -222,7 +243,8 @@ static int spi_write_sr1_sr2(RtkFlashSession *s, uint8_t sr1, uint8_t sr2) {
         write_checked(s, 0x61, 0xff))
         rc = -1;
     int wp_rc = set_wp_gate(s, 0);
-    return (rc || wp_rc) ? -1 : 0;
+    if (rc || wp_rc) return -1;
+    return spi_wait_flash_ready(s, 1000);
 }
 
 static int spi_simple_cmd(RtkFlashSession *s, uint8_t ctrl, uint8_t opcode) {
@@ -290,11 +312,14 @@ uint32_t rtk_flash_classify(const uint8_t id[3], RtkFlashChip *out) {
 /* The marking is independent evidence supplied by the operator. RDID alone
  * does not distinguish either Macronix erase geometry or Winbond SR3. */
 static const RtkFlashProfile profiles[] = {
-    {"MX25L1605",  {0xc2, 0x20, 0x15}, RTK_FLASH_LARGE_SECTOR, 0x9c, false, false},
-    {"MX25L1605D", {0xc2, 0x20, 0x15}, RTK_FLASH_SECTOR_SIZE,  0xbc, false, false},
-    {"W25Q16DV",   {0xef, 0x40, 0x15}, RTK_FLASH_SECTOR_SIZE,  0xfc, true, false},
-    {"W25Q16JV-IQ",{0xef, 0x40, 0x15}, RTK_FLASH_SECTOR_SIZE,  0xfc, true, true},
-    {"GD25Q16C",   {0xc8, 0x40, 0x15}, RTK_FLASH_SECTOR_SIZE,  0xfc, true, false},
+    {"MX25L1605",  {0xc2, 0x20, 0x15}, RTK_FLASH_LARGE_SECTOR, 0x9c, false, false, RTK_SFDP_ABSENT},
+    {"MX25L1605D", {0xc2, 0x20, 0x15}, RTK_FLASH_SECTOR_SIZE,  0xbc, false, false, RTK_SFDP_ABSENT},
+    {"MX25L1606E", {0xc2, 0x20, 0x15}, RTK_FLASH_SECTOR_SIZE,  0xbc, false, false, RTK_SFDP_REQUIRED},
+    {"MX25V16066", {0xc2, 0x20, 0x15}, RTK_FLASH_SECTOR_SIZE,  0xbc, false, false, RTK_SFDP_REQUIRED},
+    {"MX25V1606F", {0xc2, 0x20, 0x15}, RTK_FLASH_SECTOR_SIZE,  0xbc, false, false, RTK_SFDP_REQUIRED},
+    {"W25Q16DV",   {0xef, 0x40, 0x15}, RTK_FLASH_SECTOR_SIZE,  0xfc, true,  false, RTK_SFDP_OPTIONAL},
+    {"W25Q16JV-IQ",{0xef, 0x40, 0x15}, RTK_FLASH_SECTOR_SIZE,  0xfc, true,  true,  RTK_SFDP_OPTIONAL},
+    {"GD25Q16C",   {0xc8, 0x40, 0x15}, RTK_FLASH_SECTOR_SIZE,  0xfc, true,  false, RTK_SFDP_OPTIONAL},
 };
 
 const RtkFlashProfile *rtk_flash_profile(const char *model) {
@@ -318,26 +343,52 @@ int rtk_flash_select_profile(RtkFlashSession *s, const RtkFlashProfile *profile)
     return 0;
 }
 
-/* Both supported marked Macronix parts are pre-SFDP revisions. An SFDP
- * response contradicts that marking even if the 4 KiB erase sizes happen to match. */
+static bool macronix_table_matches(const RtkFlashProfile *marked, const RtkSfdpTable *table) {
+    if (table->major_rev != 1 || table->raw_data_len < 12) return false;
+    const uint8_t *data = table->raw_data;
+    if ((data[8] & 0x01u) || data[2] != 0) return false; /* Individual locks or different Vcc. */
+    bool software_reset = (data[4] & 0x08u) != 0;
+    if (!strcmp(marked->model, "MX25L1606E")) return data[3] == 0x27 && !software_reset;
+    if (!strcmp(marked->model, "MX25V16066")) return data[3] == 0x23 && software_reset;
+    if (!strcmp(marked->model, "MX25V1606F")) return data[3] == 0x23 && !software_reset;
+    return false;
+}
+
+/* Cross-check an operator-supplied chip marking against live or saved SFDP.
+ * Pre-SFDP Macronix parts (MX25L1605/D) reject SFDP responses; SFDP-capable
+ * Macronix parts (MX25L1606E, MX25V16066, MX25V1606F) require uniform 4 KiB
+ * erase (0x20), WREN (0x06) SR protocol, and matching Macronix vendor table
+ * flags when the 0xC2 table is present. */
 bool rtk_flash_marking_fits(const RtkFlashProfile *marked, const RtkSfdpInfo *sf, uint32_t capacity) {
     if (!marked || !sf) return false;
     if (!sf->supported) {
+        if (marked->sfdp_mode == RTK_SFDP_REQUIRED) return false;
         uint8_t blank = sf->raw_header[0];
         if (blank != 0xff && blank != 0x00) return false;
         for (size_t i = 1; i < sizeof(sf->raw_header); ++i)
             if (sf->raw_header[i] != blank) return false;
         return true;
     }
-    return marked->jedec[0] != 0xc2 &&
-           rtk_sfdp_uniform_erase20(sf, capacity) == marked->erase_size;
+    if (marked->sfdp_mode == RTK_SFDP_ABSENT) return false;
+    if (rtk_sfdp_uniform_erase20(sf, capacity) != marked->erase_size) return false;
+    if (marked->jedec[0] == 0xc2) {
+        /* BFPT DW1 bits 4:3 must indicate non-volatile SR with WREN (0x06). */
+        if (sf->raw_bfpt_len < 4 || (sf->raw_bfpt[0] & 0x18u) != 0) return false;
+        if (sf->header_count > RTK_SFDP_MAX_TABLES || sf->table_count > RTK_SFDP_MAX_TABLES) return false;
+        for (size_t i = 1; i < sf->table_count; ++i) {
+            const RtkSfdpTable *table = &sf->tables[i];
+            if (table->id_msb == 0xff && table->id_lsb == 0xc2 && !macronix_table_matches(marked, table))
+                return false;
+        }
+    }
+    return true;
 }
 
 /* The G32X capture and Macronix PM2728 / PM2936 agree on the operations
  * used by this profile. The label describes a write protocol, not a part marking.
  * Do not expose it as an override for chips with an ambiguous JEDEC ID. */
 static const RtkFlashProfile g32x_macronix = {
-    "Macronix 16 Mbit, G32X SFDP", {0xc2, 0x20, 0x15}, 4096u, 0xbc, false, false
+    "Macronix 16 Mbit, G32X SFDP", {0xc2, 0x20, 0x15}, 4096u, 0xbc, false, false, RTK_SFDP_REQUIRED
 };
 
 static bool matches_g32x_macronix(const RtkFlashChip *chip, const RtkFlashProbeInfo *p) {
@@ -601,9 +652,14 @@ int rtk_flash_protect(RtkFlashSession *s) {
     s->in_atomic_op = true;
     RtkFlashStatus actual;
     RtkFlashStatus saved = s->saved_status;
-    int rc = restore_sector_lock(s);
     /* The WP gate may have moved even if its last transfer returned an error. */
-    if (set_wp_gate(s, 0) || rtk_flash_read_status(s, &actual)) rc = -1;
+    int rc = set_wp_gate(s, 0);
+    if (wait_for_flash_idle(s)) {
+        s->in_atomic_op = prev_atomic;
+        return -1;
+    }
+    if (restore_sector_lock(s)) rc = -1;
+    if (rtk_flash_read_status(s, &actual)) rc = -1;
     else if (!saved.wps_individual_locks && !protection_matches(s, actual, saved.sr1, saved.sr2)) {
         if (write_protection_status(s, saved.sr1, saved.sr2)) rc = -1;
     }
@@ -661,7 +717,7 @@ int rtk_flash_erase_sector(RtkFlashSession *s, uint32_t addr) {
 int rtk_flash_program_page(RtkFlashSession *s, uint32_t addr,
                            const uint8_t *data, size_t length,
                            size_t write_chunk) {
-    if (!s->entered || !s->write_enabled || !s->unlocked)
+    if (!s->entered || !s->write_enabled || !s->unlocked || !s->chip.profile)
         return fail(s, "Flash must be unlocked before programming.");
     if (!data || length == 0 || write_chunk == 0 || write_chunk > RTK_FLASH_PAGE_SIZE ||
         addr >= s->chip.capacity || length > s->chip.capacity - addr)
@@ -846,23 +902,11 @@ int rtk_flash_rollback(RtkFlashSession *s, const uint8_t *original, uint32_t cap
     uint8_t mode;
     int rc = rtk_flash_probe(s, &mode);
     if (!rc && !(mode & 0x80)) rc = fail(s, "ISP is unavailable for rollback.");
-    if (!rc) rc = wait_bits(s, 0x60, 1, 0, 10000);
-    if (!rc) rc = wait_bits(s, 0x6f, 0x20, 0, 5000);
+    if (!rc) rc = wait_for_flash_idle(s);
     if (!rc) {
         uint8_t id[3];
         rc = read_id_once(s, id);
         if (!rc && memcmp(id, s->chip.jedec, 3)) rc = fail(s, "Flash identity changed before rollback.");
-    }
-    if (!rc) {
-        uint8_t busy = 1;
-        uint64_t start = s->io.now_ms(s->io.context);
-        while (busy & 1) {
-            if (spi_read_sr(s, 0x05, &busy)) { rc = -1; break; }
-            if (busy == 0xff || s->io.now_ms(s->io.context) - start > 10000) {
-                rc = fail(s, "Flash not ready for rollback."); break;
-            }
-            if (busy & 1) s->io.sleep_ms(s->io.context, 5);
-        }
     }
     uint32_t unit = s->chip.profile->erase_size;
     RtkFlashStats stats = {0};

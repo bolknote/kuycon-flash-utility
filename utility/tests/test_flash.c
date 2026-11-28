@@ -1,4 +1,5 @@
 #include "utest.h"
+#include "g32x_sfdp_fixture.h"
 #include "../src/rtk_flash.c"
 #include <stdlib.h>
 
@@ -13,6 +14,7 @@ typedef struct {
     uint8_t regs[256];
     uint8_t id[3];
     uint8_t sr1, sr2, sr3, scur;
+    uint8_t nv_sr1, nv_sr2;
     bool has_sfdp;
     uint8_t sfdp[256];
     uint8_t wp_gate;
@@ -24,6 +26,9 @@ typedef struct {
     bool fail_next_unlocked_status, ignore_relock, lose_erase_ack;
     uint32_t corrupt_read_offset;
     unsigned sr3_reads, sector_unlocks, sector_locks;
+    unsigned status_write_ms, erase_ms_after_lost_ack;
+    uint64_t flash_busy_until;
+    bool cancel_while_flash_busy;
     uint8_t fifo[RTK_FLASH_PAGE_SIZE];
     size_t fifo_len;
     uint32_t read_cursor;
@@ -42,7 +47,9 @@ static void nor_init(NorMock *m, uint32_t cap, const uint8_t id[3],
     m->erase_size = RTK_FLASH_SECTOR_SIZE;
     m->corrupt_read_offset = 0x1005;
     memcpy(m->id, id, 3);
-    m->sr1 = sr1; m->sr2 = sr2; m->sr3 = sr3;
+    m->sr1 = m->nv_sr1 = sr1;
+    m->sr2 = m->nv_sr2 = sr2;
+    m->sr3 = sr3;
     memset(m->sfdp, 0xff, sizeof(m->sfdp));
     m->regs[0x6f] = 0x00;
     m->regs[0x6c] = 0x45;
@@ -145,6 +152,12 @@ static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
             if (val & 0x01) {
                 uint8_t op = m->regs[0x61];
                 if (op == 0xc7 || op == 0x60) abort(); /* Chip Erase MUST NEVER happen */
+                if (m->time < m->flash_busy_until && op != 0x05) {
+                    /* The ISP transfer completes even when the NOR ignores the opcode. */
+                    memset(&m->regs[0x67], 0xff, 3);
+                    m->regs[0x60] = (uint8_t)(val & ~1u);
+                    return 0;
+                }
                 if (op == 0x9f) {
                     memcpy(&m->regs[0x67], m->id, 3);
                 } else if (op == 0x90) {
@@ -170,7 +183,7 @@ static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
                     m->regs[0x68] = (m->has_sfdp && a < sizeof(m->sfdp)) ? m->sfdp[a] : 0xff;
                     m->regs[0x69] = (m->has_sfdp && a + 1u < sizeof(m->sfdp)) ? m->sfdp[a + 1u] : 0xff;
                 } else if (op == 0x05) {
-                    m->regs[0x67] = m->sr1;
+                    m->regs[0x67] = (uint8_t)(m->sr1 | (m->time < m->flash_busy_until));
                 } else if (op == 0x35) {
                     m->regs[0x67] = m->sr2;
                 } else if (op == 0x15) {
@@ -178,8 +191,16 @@ static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
                     m->regs[0x67] = m->sr3;
                 } else if (op == 0x01) {
                     if (m->wp_gate == 1 && !m->force_wp_stuck) {
+                        uint8_t enable = m->regs[0x63];
+                        if (enable != 0x06 && (enable != 0x50 || m->id[0] == 0xc2))
+                            return -1;
                         m->sr1 = m->regs[0x64];
                         if ((val & 0xfe) == 0x70) m->sr2 = m->regs[0x65];
+                        if (enable == 0x06) {
+                            m->nv_sr1 = m->sr1;
+                            if ((val & 0xfe) == 0x70) m->nv_sr2 = m->sr2;
+                            m->flash_busy_until = m->time + m->status_write_ms;
+                        }
                     }
                 } else if (op == 0x04) {
                     ++m->wrdi_count;
@@ -210,6 +231,7 @@ static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
                     ++m->erases;
                     if (m->lose_erase_ack) {
                         m->lose_erase_ack = false;
+                        m->flash_busy_until = m->time + m->erase_ms_after_lost_ack;
                         m->regs[0x60] = (uint8_t)(val & ~1u);
                         return -1;
                     }
@@ -245,7 +267,11 @@ static int nor_write_bytes(void *ctx, uint8_t reg, const uint8_t *data, size_t l
 }
 
 static uint64_t nor_now(void *ctx) { return ((NorMock *)ctx)->time; }
-static void nor_sleep(void *ctx, unsigned ms) { ((NorMock *)ctx)->time += ms; }
+static void nor_sleep(void *ctx, unsigned ms) {
+    NorMock *m = ctx;
+    if (m->cancel_while_flash_busy && m->time < m->flash_busy_until) m->cancel = true;
+    m->time += ms;
+}
 static bool nor_cancel(void *ctx) { return ((NorMock *)ctx)->cancel; }
 
 static RtkFlashIO nor_io(NorMock *m) {
@@ -270,10 +296,13 @@ UTEST(flash_policy, rejects_chip_erase_and_unenabled_writes) {
     uint8_t dummy[16] = {1};
     UT_ASSERT_EQ_INT(rtk_flash_program_page(&s, 0, dummy, 16, 16), -1);
 
-    /* Even with writes enabled, Chip Erase (0xC7, 0x60) is ALWAYS rejected! */
+    /* Even with writes enabled, Chip Erase (0xC7, 0x60) and unused control bytes are rejected. */
     rtk_flash_allow_writes(&s, true);
     UT_ASSERT_EQ_INT(write_checked(&s, 0x61, 0xc7), -1);
     UT_ASSERT_EQ_INT(write_checked(&s, 0x61, 0x60), -1);
+    UT_ASSERT_EQ_INT(write_checked(&s, 0x60, 0x60), -1);
+    UT_ASSERT_EQ_INT(write_checked(&s, 0x60, 0x61), -1);
+    UT_ASSERT_EQ_INT(write_checked(&s, 0x63, 0x50), -1);
     UT_ASSERT_EQ_INT(write_fifo_checked(&s, dummy, 16), -1); /* not unlocked yet */
 
     UT_ASSERT_EQ_INT(rtk_flash_finish(&s), 0);
@@ -705,8 +734,8 @@ static void fill_mx25l1606e_sfdp(uint8_t sfdp[256]) {
     };
     const uint8_t mxic[16] = {
         0x00, 0x36, 0x00, 0x27, /* VCC max 3.6V, min 2.7V */
-        0xf6, 0x4f, 0xff, 0xff, /* feature flags */
-        0x21, 0xfe, 0xdc, 0xff, /* frequency / timing */
+        0xf6, 0x4f, 0xff, 0xff, /* feature flags (Hold#=1, DPD=1, no SW reset) */
+        0xfe, 0xcf, 0xff, 0xff, /* no WPSEL (bit 0=0), Secured OTP=1 */
         0xff, 0xff, 0xff, 0xff
     };
     memcpy(sfdp, hdr, sizeof(hdr));
@@ -795,28 +824,221 @@ UTEST(flash_probe, sfdp_rems_res_and_scur_decoding) {
     UT_ASSERT_EQ_INT(rtk_flash_finish(&s), 0);
     nor_free(&m);
 
-    /* 4. Parser edge cases: NULL args, bit-31 density, non-BFPT header, >64B clamp. */
+    /* 4. Parser edge cases: NULL args, bit-31 density, non-uniform DW1, non-BFPT header, >64B clamp. */
     RtkSfdpInfo info;
     uint8_t hdr[16] = {'S', 'F', 'D', 'P', 0x06, 0x01, 0x00, 0xff,
                        0x00, 0x06, 0x01, 0x14, 0x30, 0x00, 0x00, 0xff};
     uint8_t big_bfpt[80];
     memset(big_bfpt, 0, sizeof(big_bfpt));
-    big_bfpt[0] = 0x00; big_bfpt[1] = 0xff; /* no uniform 4K in DW1 */
+    big_bfpt[0] = 0x00; big_bfpt[1] = 0xff; /* hybrid/non-uniform DW1 -> must NOT confirm uniform 4K */
     /* DW2 with bit 31 = 1, exponent = 24 -> 2^(24-3) = 2 MiB */
     big_bfpt[4] = 0x18; big_bfpt[5] = 0x00; big_bfpt[6] = 0x00; big_bfpt[7] = 0x80;
-    big_bfpt[28] = 0x0c; big_bfpt[29] = 0x20; /* 4 KiB = 0x20 via DW8 */
+    big_bfpt[28] = 0x0c; big_bfpt[29] = 0x20; /* 4 KiB = 0x20 in DW8 alone is not uniform */
     UT_ASSERT_EQ_INT(rtk_flash_parse_sfdp(NULL, big_bfpt, sizeof(big_bfpt), &info), -1);
     UT_ASSERT_EQ_INT(rtk_flash_parse_sfdp(hdr, big_bfpt, sizeof(big_bfpt), NULL), -1);
     UT_ASSERT_EQ_INT(rtk_flash_parse_sfdp(hdr, big_bfpt, sizeof(big_bfpt), &info), 0);
     UT_ASSERT_EQ_U64(info.raw_bfpt_len, 64u);
     UT_ASSERT_EQ_U64(info.density_bytes, 0x200000u);
+    UT_ASSERT(!info.erase_4k_20_confirmed);
+    UT_ASSERT_EQ_U64(rtk_sfdp_uniform_erase20(&info, 0x200000u), 0u);
+
+    /* Uniform DW1 + matching DW8 confirms 4 KiB 0x20. */
+    big_bfpt[0] = 0xe5; big_bfpt[1] = 0x20;
+    UT_ASSERT_EQ_INT(rtk_flash_parse_sfdp(hdr, big_bfpt, sizeof(big_bfpt), &info), 0);
     UT_ASSERT(info.erase_4k_20_confirmed);
+    UT_ASSERT_EQ_U64(rtk_sfdp_uniform_erase20(&info, 0x200000u), 4096u);
+
+    /* Conflicting second 0x20 erase size invalidates uniform 4 KiB confirmation. */
+    big_bfpt[30] = 0x10; big_bfpt[31] = 0x20;
+    UT_ASSERT_EQ_INT(rtk_flash_parse_sfdp(hdr, big_bfpt, sizeof(big_bfpt), &info), 0);
+    UT_ASSERT(!info.erase_4k_20_confirmed);
 
     hdr[8] = 0xc2; /* vendor header instead of BFPT */
     UT_ASSERT_EQ_INT(rtk_flash_parse_sfdp(hdr, big_bfpt, sizeof(big_bfpt), &info), 0);
     UT_ASSERT(info.supported);
     UT_ASSERT_EQ_U64(info.raw_bfpt_len, 0u);
     UT_ASSERT(!info.erase_4k_20_confirmed);
+
+    /* 5. WRSR WIP polling waits cleanly for non-volatile SR write cycle, and SFDP-capable Macronix markings cross-check vendor table. */
+    nor_init(&m, 0x200000, mx, 0xbc, 0, 0);
+    m.status_write_ms = 50;
+    m.has_sfdp = true;
+    fill_mx25l1606e_sfdp(m.sfdp);
+    rtk_flash_init(&s, nor_io(&m));
+    UT_ASSERT_EQ_INT(rtk_flash_enter(&s), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_identify(&s, NULL), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &probe), 0);
+    UT_ASSERT(rtk_flash_marking_fits(rtk_flash_profile("MX25L1606E"), &probe.sfdp, 0x200000u));
+    UT_ASSERT(!rtk_flash_marking_fits(rtk_flash_profile("MX25V1606F"), &probe.sfdp, 0x200000u));
+    UT_ASSERT(!rtk_flash_marking_fits(rtk_flash_profile("MX25V16066"), &probe.sfdp, 0x200000u));
+    UT_ASSERT(!rtk_flash_marking_fits(rtk_flash_profile("MX25L1605D"), &probe.sfdp, 0x200000u));
+    /* Flipping vendor table to 2.3V + SW reset matches MX25V16066 only. */
+    probe.sfdp.tables[1].raw_data[3] = 0x23;
+    probe.sfdp.tables[1].raw_data[4] = 0xfc;
+    UT_ASSERT(rtk_flash_marking_fits(rtk_flash_profile("MX25V16066"), &probe.sfdp, 0x200000u));
+    UT_ASSERT(!rtk_flash_marking_fits(rtk_flash_profile("MX25V1606F"), &probe.sfdp, 0x200000u));
+    /* WPSEL=1 (individual lock bit) rejected on all Macronix SFDP profiles. */
+    probe.sfdp.tables[1].raw_data[8] |= 0x01;
+    UT_ASSERT(!rtk_flash_marking_fits(rtk_flash_profile("MX25V16066"), &probe.sfdp, 0x200000u));
+
+    UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &probe), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, rtk_flash_profile("MX25L1606E")), 0);
+    rtk_flash_allow_writes(&s, true);
+    UT_ASSERT_EQ_INT(rtk_flash_unprotect(&s), 0);
+    UT_ASSERT_EQ_HEX(m.sr1, 0x00);
+    UT_ASSERT_EQ_INT(rtk_flash_finish(&s), 0);
+    UT_ASSERT_EQ_HEX(m.sr1, 0xbc);
+    UT_ASSERT(s.protection_restored && s.reset_confirmed);
+    nor_free(&m);
+}
+
+UTEST(protection, cancellation_during_g32x_status_write) {
+    const uint8_t id[] = {0xc2, 0x20, 0x15};
+    for (unsigned stalled = 0; stalled <= 1; ++stalled) {
+        NorMock m;
+        RtkFlashSession s;
+        RtkFlashProbeInfo probe;
+        nor_init(&m, 0x200000, id, 0xbc, 0, 0);
+        m.has_sfdp = true;
+        load_g32x_sfdp(m.sfdp);
+        rtk_flash_init(&s, nor_io(&m));
+        UT_ASSERT_EQ_INT(rtk_flash_enter(&s), 0);
+        UT_ASSERT_EQ_INT(rtk_flash_identify(&s, NULL), 0);
+        UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &probe), 0);
+        UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, NULL), 0);
+        rtk_flash_allow_writes(&s, true);
+
+        m.status_write_ms = 150;
+        m.cancel_while_flash_busy = true;
+        UT_ASSERT_EQ_INT(rtk_flash_unprotect(&s), -1);
+        UT_ASSERT(m.cancel && s.protection_pending && m.time < m.flash_busy_until);
+        UT_ASSERT_EQ_HEX(m.sr1, 0);
+        if (stalled) {
+            /* If WIP outlasts cleanup, a later attempt must still restore protection. */
+            m.flash_busy_until = m.time + 20000;
+            UT_ASSERT_EQ_INT(rtk_flash_finish(&s), -1);
+            UT_ASSERT_STR_CONTAINS(s.cleanup_error, "WIP");
+            UT_ASSERT(s.protection_pending && !s.protection_restored && !s.reset_attempted);
+            UT_ASSERT_EQ_HEX(m.sr1, 0);
+            m.flash_busy_until = m.time + 150;
+        }
+        UT_ASSERT_EQ_INT(rtk_flash_finish(&s), 0);
+        UT_ASSERT_EQ_HEX(m.nv_sr1, 0xbc);
+        UT_ASSERT_EQ_HEX(m.sr1, 0xbc);
+        UT_ASSERT(s.protection_restored && s.reset_confirmed && !s.protection_pending);
+        UT_ASSERT_EQ_U64(m.erases, 0);
+        UT_ASSERT_EQ_U64(m.programs, 0);
+        nor_free(&m);
+    }
+}
+
+UTEST(protection, temporary_unlock_preserves_power_on_status) {
+    const char *models[] = {"W25Q16DV", "W25Q16JV-IQ", "GD25Q16C"};
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); ++i) {
+        const RtkFlashProfile *profile = rtk_flash_profile(models[i]);
+        NorMock m;
+        RtkFlashSession s;
+        nor_init(&m, 0x200000, profile->jedec, 0x1c, 0x02, 0);
+        /* Another application previously configured volatile protection. */
+        m.sr1 = 0x08;
+        m.sr2 = 0x42;
+        rtk_flash_init(&s, nor_io(&m));
+        UT_ASSERT_EQ_INT(rtk_flash_enter(&s), 0);
+        UT_ASSERT_EQ_INT(rtk_flash_identify(&s, NULL), 0);
+        UT_ASSERT_EQ_INT(rtk_flash_select_profile(&s, profile), 0);
+        rtk_flash_allow_writes(&s, true);
+        UT_ASSERT_EQ_INT(rtk_flash_unprotect(&s), 0);
+        UT_ASSERT_EQ_HEX(m.sr1, 0);
+        UT_ASSERT_EQ_HEX(m.sr2, 0x02);
+        UT_ASSERT_EQ_HEX(m.regs[0x62], 0x06);
+        UT_ASSERT_EQ_HEX(m.regs[0x63], 0x50);
+        UT_ASSERT_EQ_INT(write_checked(&s, 0x62, 0x50), -1);
+        UT_ASSERT_EQ_INT(write_checked(&s, 0x63, 0x06), -1);
+        /* A power cut here would reload these two nonvolatile bytes. */
+        UT_ASSERT_EQ_HEX(m.nv_sr1, 0x1c);
+        UT_ASSERT_EQ_HEX(m.nv_sr2, 0x02);
+        UT_ASSERT_EQ_INT(rtk_flash_finish(&s), 0);
+        UT_ASSERT_EQ_HEX(m.sr1, 0x08);
+        UT_ASSERT_EQ_HEX(m.sr2, 0x42);
+        UT_ASSERT_EQ_HEX(m.nv_sr1, 0x1c);
+        UT_ASSERT_EQ_HEX(m.nv_sr2, 0x02);
+        nor_free(&m);
+    }
+}
+
+UTEST(recovery, rollback_waits_for_busy_nor_before_checking_identity) {
+    const uint8_t id[] = {0xc2, 0x20, 0x15};
+    NorMock m;
+    RtkFlashSession s;
+    nor_init(&m, 0x200000, id, 0xbc, 0, 0);
+    rtk_flash_init(&s, nor_io(&m));
+    UT_ASSERT_EQ_INT(rtk_flash_enter(&s), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_identify(&s, NULL), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_select_profile(&s, rtk_flash_profile("MX25L1605D")), 0);
+    uint8_t *original = malloc(m.capacity);
+    UT_ASSERT_NOT_NULL(original);
+    memcpy(original, m.mem, m.capacity);
+    rtk_flash_allow_writes(&s, true);
+    UT_ASSERT_EQ_INT(rtk_flash_unprotect(&s), 0);
+    m.lose_erase_ack = true;
+    m.erase_ms_after_lost_ack = 150;
+    UT_ASSERT_EQ_INT(rtk_flash_erase_sector(&s, 0x2000), -1);
+    UT_ASSERT(s.image_unverified && m.time < m.flash_busy_until);
+    UT_ASSERT_EQ_INT(rtk_flash_rollback(&s, original, m.capacity, 128, 128), 0);
+    UT_ASSERT_EQ_U64(m.erases, 2);
+    UT_ASSERT_MEM_EQ(m.mem, original, m.capacity);
+    UT_ASSERT(!s.image_unverified);
+
+    m.lose_erase_ack = true;
+    UT_ASSERT_EQ_INT(rtk_flash_erase_sector(&s, 0x2000), -1);
+    m.id[0] = 0xef;
+    UT_ASSERT_EQ_INT(rtk_flash_rollback(&s, original, m.capacity, 128, 128), -1);
+    UT_ASSERT_STR_CONTAINS(s.error, "identity changed");
+    UT_ASSERT_EQ_U64(m.erases, 3);
+    UT_ASSERT(s.image_unverified && !s.reset_attempted);
+    free(original);
+    nor_free(&m);
+}
+
+UTEST(flash_probe, marked_macronix_checks_vendor_table_by_full_id) {
+    const uint8_t id[] = {0xc2, 0x20, 0x15};
+    const RtkFlashProfile *correct = rtk_flash_profile("MX25V1606F");
+    const RtkFlashProfile *wrong = rtk_flash_profile("MX25V16066");
+    NorMock m;
+    RtkFlashSession s;
+    RtkFlashProbeInfo probe;
+    nor_init(&m, 0x200000, id, 0xbc, 0, 0);
+    m.has_sfdp = true;
+    load_g32x_sfdp(m.sfdp);
+    m.sfdp[6] = 2;
+    memcpy(m.sfdp + 24, m.sfdp + 16, 8);
+    /* A different 16-bit ID ends in C2 and contains unrelated parameters. */
+    m.sfdp[20] = 0x80;
+    m.sfdp[23] = 0x01;
+    rtk_flash_init(&s, nor_io(&m));
+    UT_ASSERT_EQ_INT(rtk_flash_enter(&s), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_identify(&s, NULL), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &probe), 0);
+    UT_ASSERT_EQ_U64(probe.sfdp.table_count, 3);
+    UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, correct), 0);
+    UT_ASSERT(s.chip.profile == correct);
+    UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, wrong), -1);
+    UT_ASSERT_NULL(s.chip.profile);
+    m.sfdp[16] = 0x84; /* A standard optional parameter table precedes the vendor table. */
+    m.sfdp[23] = 0xff;
+    UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &probe), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, wrong), -1);
+    m.sfdp[26] = 2; /* Unknown vendor table layout. */
+    UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &probe), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, correct), -1);
+    m.sfdp[26] = 1;
+    m.sfdp[27] = 2; /* The real vendor header now declares only eight bytes. */
+    UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &probe), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, correct), -1);
+    UT_ASSERT_EQ_INT(rtk_flash_finish(&s), 0);
+    UT_ASSERT_EQ_U64(m.erases, 0);
+    UT_ASSERT_EQ_U64(m.programs, 0);
+    nor_free(&m);
 }
 
 UTEST_MAIN()

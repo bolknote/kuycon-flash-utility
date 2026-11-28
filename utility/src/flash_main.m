@@ -1,344 +1,16 @@
-#import <Foundation/Foundation.h>
-#import <IOKit/IOKitLib.h>
-#import <IOKit/pwr_mgt/IOPMLib.h>
-#include <CommonCrypto/CommonDigest.h>
-#include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
+#define G32X_ALLOW_FIFO_WRITE 1
 #include "rtk_flash.h"
-#include "host_safety.h"
-#include "sfdp_report.h"
+#include "ioav_host.h"
 
 #define MAX_PRESERVE_RANGES 32
 #define G32X_SETTINGS_BANK_OFFSET 0x1a0000u
 #define G32X_SETTINGS_BANK_LENGTH 0x010000u
 
-typedef CFTypeRef (*AVCreate)(CFAllocatorRef, io_service_t);
-typedef IOReturn (*AVEdid)(CFTypeRef, CFDataRef *);
-typedef IOReturn (*AVRead)(CFTypeRef, uint32_t, uint32_t, void *, uint32_t);
-typedef IOReturn (*AVWrite)(CFTypeRef, uint32_t, uint32_t, void *, uint32_t);
-#ifndef G32X_TESTING
-static AVCreate av_create;
-static AVEdid av_edid;
-#endif
-static AVRead av_read;
-static AVWrite av_write;
-static volatile sig_atomic_t interrupted;
-
-#ifdef G32X_TESTING
-static bool (*test_load_api_fn)(void);
-static NSArray<NSDictionary *> *(*test_displays_fn)(void);
-static CFTypeRef (*test_open_display_fn)(NSDictionary *);
-static uint64_t (*test_now_ms_fn)(void *);
-static void (*test_sleep_ms_fn)(void *, unsigned);
-static void (*test_usleep_fn)(useconds_t);
-static IOReturn (*test_pm_create_fn)(CFStringRef, IOPMAssertionLevel, CFStringRef, IOPMAssertionID *);
-static IOReturn (*test_pm_release_fn)(IOPMAssertionID);
-static int (*test_renamex_np_fn)(const char *, const char *, unsigned int);
-static int (*test_link_fn)(const char *, const char *);
-static int (*test_unlink_fn)(const char *);
-static bool test_skip_sigaction;
-#endif
-
-static void stop_signal(int sig) { (void)sig; interrupted = 1; }
-static uint64_t milliseconds(void *context) {
-#ifdef G32X_TESTING
-    if (test_now_ms_fn) return test_now_ms_fn(context);
-#endif
-    (void)context;
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
-}
-static void sleep_ms(void *context, unsigned ms) {
-#ifdef G32X_TESTING
-    if (test_sleep_ms_fn) { test_sleep_ms_fn(context, ms); return; }
-#endif
-    (void)context;
-    struct timespec t = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000};
-    while (nanosleep(&t, &t) && errno == EINTR) {}
-}
-static void delay_micros(useconds_t us) {
-#ifdef G32X_TESTING
-    if (test_usleep_fn) { test_usleep_fn(us); return; }
-#endif
-    usleep(us);
-}
-static IOReturn pm_create_assertion(CFStringRef type, IOPMAssertionLevel level,
-                                    CFStringRef name, IOPMAssertionID *out_id) {
-#ifdef G32X_TESTING
-    if (test_pm_create_fn) return test_pm_create_fn(type, level, name, out_id);
-#endif
-    return IOPMAssertionCreateWithName(type, level, name, out_id);
-}
-static IOReturn pm_release_assertion(IOPMAssertionID assertion_id) {
-#ifdef G32X_TESTING
-    if (test_pm_release_fn) return test_pm_release_fn(assertion_id);
-#endif
-    return IOPMAssertionRelease(assertion_id);
-}
-static bool was_cancelled(void *context) { (void)context; return interrupted != 0; }
-
-static NSString *sha_data(NSData *data) {
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
-    return hex_data(digest, sizeof(digest));
-}
 static uint16_t sum16_data(NSData *data) {
     const uint8_t *p = data.bytes;
     uint32_t sum = 0;
     for (size_t i = 0; i < data.length; ++i) sum += p[i];
     return (uint16_t)(sum & 0xffffu);
-}
-static NSString *utc_now(void) {
-    NSISO8601DateFormatter *format = [NSISO8601DateFormatter new];
-    return [format stringFromDate:[NSDate date]];
-}
-static int write_all(int fd, const void *buffer, size_t length) {
-    const uint8_t *p = buffer;
-    while (length) {
-        ssize_t n = write(fd, p, length);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return -1;
-        p += n;
-        length -= (size_t)n;
-    }
-    return 0;
-}
-static int reserve_file(NSString *path) {
-    return open(path.fileSystemRepresentation, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-}
-
-static bool load_api(void) {
-#ifdef G32X_TESTING
-    return test_load_api_fn && test_load_api_fn();
-#else
-    void *handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
-    if (!handle) return false;
-    av_create = (AVCreate)dlsym(handle, "IOAVServiceCreateWithService");
-    av_edid = (AVEdid)dlsym(handle, "IOAVServiceCopyEDID");
-    av_read = (AVRead)dlsym(handle, "IOAVServiceReadI2C");
-    av_write = (AVWrite)dlsym(handle, "IOAVServiceWriteI2C");
-    return av_create && av_edid && av_read && av_write;
-#endif
-}
-
-static NSDictionary *describe_edid(NSData *data) {
-    const uint8_t *p = data.bytes;
-    const uint8_t magic[] = {0,255,255,255,255,255,255,0};
-    bool valid = data.length >= 128 && data.length % 128 == 0 && !memcmp(p, magic, 8);
-    if (valid) {
-        if (data.length < (size_t)(p[126] + 1) * 128) valid = false;
-        for (size_t off = 0; off < data.length; off += 128) {
-            unsigned sum = 0;
-            for (size_t j = 0; j < 128; ++j) sum += p[off + j];
-            if ((sum & 255) != 0) valid = false;
-        }
-    }
-    NSMutableDictionary *d = [@{@"edid_valid": @(valid), @"edid_bytes": @(data.length),
-                               @"edid_sha256": sha_data(data)} mutableCopy];
-    if (data.length >= 128) {
-        unsigned vendor = (p[8] << 8) | p[9];
-        char manufacturer[] = {(char)('A' - 1 + ((vendor >> 10) & 31)),
-                               (char)('A' - 1 + ((vendor >> 5) & 31)),
-                               (char)('A' - 1 + (vendor & 31)), 0};
-        d[@"manufacturer"] = [NSString stringWithUTF8String:manufacturer];
-        d[@"product_id"] = @(p[10] | (p[11] << 8));
-        for (size_t off = 54; off + 18 <= 126; off += 18) {
-            if (!p[off] && !p[off+1] && !p[off+2] && p[off+3] == 0xfc && !p[off+4]) {
-                size_t len = 13;
-                for (size_t k = 0; k < 13; ++k) {
-                    if (p[off+5+k] == '\n' || p[off+5+k] == '\0') { len = k; break; }
-                }
-                NSString *name = [[NSString alloc] initWithBytes:p+off+5 length:len encoding:NSASCIIStringEncoding];
-                if (name) d[@"name"] = [name stringByTrimmingCharactersInSet:
-                                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            }
-        }
-    }
-    return d;
-}
-
-static NSArray<NSDictionary *> *displays(void) {
-#ifdef G32X_TESTING
-    return test_displays_fn ? test_displays_fn() : @[];
-#else
-    NSMutableArray *result = [NSMutableArray new];
-    io_iterator_t iterator = IO_OBJECT_NULL;
-    kern_return_t r = IOServiceGetMatchingServices(kIOMainPortDefault,
-                            IOServiceMatching("DCPAVServiceProxy"), &iterator);
-    if (r) return result;
-    io_service_t object;
-    while ((object = IOIteratorNext(iterator))) {
-        CFTypeRef location = IORegistryEntryCreateCFProperty(object, CFSTR("Location"), kCFAllocatorDefault, 0);
-        bool external = location && CFGetTypeID(location) == CFStringGetTypeID() &&
-                        CFEqual(location, CFSTR("External"));
-        if (location) CFRelease(location);
-        if (external) {
-            uint64_t rid = 0;
-            if (IORegistryEntryGetRegistryEntryID(object, &rid) == KERN_SUCCESS && rid != 0) {
-                CFTypeRef av = av_create(kCFAllocatorDefault, object);
-                CFDataRef edid = NULL;
-                IOReturn status = av ? av_edid(av, &edid) : kIOReturnNotOpen;
-                NSMutableDictionary *info = [@{@"service_id": [NSString stringWithFormat:@"0x%llx", (unsigned long long)rid],
-                                                @"registry_id": @(rid), @"ioav_openable": (av != NULL ? @YES : @NO),
-                                                @"edid_status": [NSString stringWithFormat:@"0x%08x", status]} mutableCopy];
-                io_string_t registry_path;
-                if (IORegistryEntryGetPath(object, kIOServicePlane, registry_path) == KERN_SUCCESS)
-                    info[@"registry_path"] = [NSString stringWithUTF8String:registry_path];
-                if (!status && edid && CFGetTypeID(edid) == CFDataGetTypeID())
-                    [info addEntriesFromDictionary:describe_edid((__bridge NSData *)edid)];
-                if (edid) CFRelease(edid);
-                if (av) CFRelease(av);
-                [result addObject:info];
-            }
-        }
-        IOObjectRelease(object);
-    }
-    IOObjectRelease(iterator);
-    return result;
-#endif
-}
-
-static CFTypeRef open_display(NSDictionary *display) {
-#ifdef G32X_TESTING
-    return test_open_display_fn ? test_open_display_fn(display) : NULL;
-#else
-    io_service_t object = IOServiceGetMatchingService(kIOMainPortDefault,
-                                  IORegistryEntryIDMatching([display[@"registry_id"] unsignedLongLongValue]));
-    if (!object) return NULL;
-    CFTypeRef av = av_create(kCFAllocatorDefault, object);
-    IOObjectRelease(object);
-    if (!av) return NULL;
-    CFDataRef edid = NULL;
-    IOReturn status = av_edid(av, &edid);
-    bool matches = !status && edid && CFGetTypeID(edid) == CFDataGetTypeID() &&
-        [sha_data((__bridge NSData *)edid) isEqualToString:display[@"edid_sha256"]];
-    if (edid) CFRelease(edid);
-    if (!matches) { CFRelease(av); return NULL; }
-    return av;
-#endif
-}
-
-typedef struct {
-    CFTypeRef service;
-    CFDictionaryRef identity;
-    int registry_lock_fd;
-    int legacy_lock_fd;
-    uint64_t locked_registry_id;
-    useconds_t delay_us;
-    FILE *trace;
-    uint64_t reads, writes, read_bytes, written_bytes;
-    unsigned service_reopens;
-    bool reset_started;
-    char last_error[256];
-} Native;
-
-static bool open_locked_display(Native *n, NSDictionary *display) {
-    NSNumber *registry_id = display[@"registry_id"];
-    if (!registry_id) return false;
-    bool reuse_lock = n->registry_lock_fd >= 0 && n->locked_registry_id == registry_id.unsignedLongLongValue;
-    int fd = reuse_lock ? n->registry_lock_fd : acquire_display_lock(registry_id.stringValue);
-    if (fd < 0) return false;
-    int legacy = reuse_lock ? n->legacy_lock_fd : acquire_legacy_lock(registry_id.stringValue);
-    if (legacy < 0) { if (!reuse_lock) close(fd); return false; }
-    CFTypeRef service = open_display(display);
-    if (!service) {
-        if (!reuse_lock) { close(legacy); close(fd); }
-        return false;
-    }
-    if (n->service) CFRelease(n->service);
-    if (!reuse_lock && n->registry_lock_fd >= 0) { close(n->legacy_lock_fd); close(n->registry_lock_fd); }
-    n->legacy_lock_fd = legacy;
-    n->service = service;
-    n->registry_lock_fd = fd;
-    n->locked_registry_id = registry_id.unsignedLongLongValue;
-    return true;
-}
-
-static bool reconnect_after_reset(Native *n) {
-    NSDictionary *ident = (__bridge NSDictionary *)n->identity;
-    NSString *path = ident[@"registry_path"];
-    NSString *hash = ident[@"edid_sha256"];
-    if (!path || !hash) return false;
-    NSMutableArray *matches = [NSMutableArray new];
-    for (NSDictionary *candidate in displays()) {
-        if ([candidate[@"registry_path"] isEqualToString:path] &&
-            [candidate[@"edid_sha256"] isEqualToString:hash]) [matches addObject:candidate];
-    }
-    if (matches.count != 1 || !open_locked_display(n, matches[0])) return false;
-    ++n->service_reopens;
-    if (n->trace) {
-        fputs("{\"event\":\"reopened_same_connector_and_edid_after_reset\"}\n", n->trace);
-        fflush(n->trace);
-    }
-    return true;
-}
-
-static void trace_io(Native *n, const char *op, uint8_t reg, const uint8_t *data,
-                     size_t length, IOReturn status) {
-    if (!n->trace) return;
-    fprintf(n->trace, "{\"ms\":%llu,\"op\":\"%s\",\"address\":74,\"register\":%u,\"length\":%zu,\"status\":\"0x%08x\",\"prefix\":\"",
-            (unsigned long long)milliseconds(NULL), op, reg, length, status);
-    size_t show = length < 16 ? length : 16;
-    for (size_t i = 0; i < show; ++i) fprintf(n->trace, "%02x", data[i]);
-    fputs("\"}\n", n->trace);
-    fflush(n->trace);
-}
-
-static int native_read(void *context, uint8_t reg, uint8_t *data, size_t length) {
-    Native *n = context;
-    if (n->delay_us) delay_micros(n->delay_us);
-    memset(data, 0xa5, length);
-    IOReturn r = av_read(n->service, RTK_FLASH_ISP_ADDRESS, reg, data, (uint32_t)length);
-    ++n->reads;
-    trace_io(n, "read", reg, data, length, r);
-    if (r && reg == 0x6f && n->reset_started && reconnect_after_reset(n)) {
-        memset(data, 0xa5, length);
-        r = av_read(n->service, RTK_FLASH_ISP_ADDRESS, reg, data, (uint32_t)length);
-        ++n->reads;
-        trace_io(n, "read", reg, data, length, r);
-    }
-    if (!r) n->read_bytes += length;
-    if (r) snprintf(n->last_error, sizeof(n->last_error),
-                    "IOAVServiceReadI2C(4A,%02X,%zu): 0x%08x", reg, length, r);
-    return r ? -1 : 0;
-}
-
-static int native_write(void *context, uint8_t reg, uint8_t value) {
-    Native *n = context;
-    if (n->delay_us) delay_micros(n->delay_us);
-    if (reg == 0xee) n->reset_started = true;
-    IOReturn r = av_write(n->service, RTK_FLASH_ISP_ADDRESS, reg, &value, 1);
-    ++n->writes;
-    trace_io(n, "write", reg, &value, 1, r);
-    if (!r) n->written_bytes += 1;
-    if (r) snprintf(n->last_error, sizeof(n->last_error),
-                    "IOAVServiceWriteI2C(4A,%02X,%02X): 0x%08x", reg, value, r);
-    return r ? -1 : 0;
-}
-
-static int native_write_bytes(void *context, uint8_t reg, const uint8_t *data, size_t length) {
-    Native *n = context;
-    if (n->delay_us) delay_micros(n->delay_us);
-    uint8_t copy[RTK_FLASH_PAGE_SIZE];
-    if (length == 0 || length > sizeof(copy)) return -1;
-    memcpy(copy, data, length);
-    IOReturn r = av_write(n->service, RTK_FLASH_ISP_ADDRESS, reg, copy, (uint32_t)length);
-    ++n->writes;
-    trace_io(n, "write_block", reg, copy, length, r);
-    if (!r) n->written_bytes += length;
-    if (r) snprintf(n->last_error, sizeof(n->last_error),
-                    "IOAVServiceWriteI2C(4A,%02X,%zu): 0x%08x", reg, length, r);
-    return r ? -1 : 0;
 }
 
 typedef struct { uint8_t *buf; uint32_t capacity, done; } MemSink;
@@ -348,54 +20,6 @@ static int mem_sink(void *ctx, uint32_t offset, const uint8_t *data, size_t len)
     memcpy(m->buf + offset, data, len);
     m->done += (uint32_t)len;
     return 0;
-}
-
-static bool valid_file_arg(NSString *raw) {
-    if (!raw || raw.length == 0 || [raw hasSuffix:@"/"]) return false;
-    if ([raw isEqualToString:@"~"] || [raw hasPrefix:@"~/"]) return false;
-    NSString *base = raw.lastPathComponent;
-    return ![base isEqualToString:@"."] && ![base isEqualToString:@".."] && ![base isEqualToString:@"/"];
-}
-
-static int publish_file(NSString *partial, NSString *output, NSMutableDictionary *report) {
-    const char *src = partial.fileSystemRepresentation;
-    const char *dst = output.fileSystemRepresentation;
-    int r;
-#ifdef G32X_TESTING
-    r = test_renamex_np_fn ? test_renamex_np_fn(src, dst, RENAME_EXCL) : renamex_np(src, dst, RENAME_EXCL);
-#else
-    r = renamex_np(src, dst, RENAME_EXCL);
-#endif
-    if (r == 0) return 0;
-    if (errno != ENOTSUP && errno != EINVAL) return -1;
-#ifdef G32X_TESTING
-    r = test_link_fn ? test_link_fn(src, dst) : link(src, dst);
-#else
-    r = link(src, dst);
-#endif
-    if (r != 0) return -1;
-#ifdef G32X_TESTING
-    r = test_unlink_fn ? test_unlink_fn(src) : unlink(src);
-#else
-    r = unlink(src);
-#endif
-    if (r != 0) report[@"partial_alias_remains"] = @YES;
-    return 0;
-}
-
-static bool parse_u64(const char *text, bool allow_hex, unsigned long long *out) {
-    if (!text || text[0] < '0' || text[0] > '9') return false;
-    int base = 10;
-    if (allow_hex && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
-        if (!text[2]) return false;
-        base = 16;
-    }
-    char *end = NULL;
-    errno = 0;
-    unsigned long long v = strtoull(text, &end, base);
-    if (errno || !end || *end) return false;
-    *out = v;
-    return true;
 }
 
 static bool parse_range(const char *text, RtkFlashRange *out) {
@@ -447,6 +71,61 @@ static bool read_hex(NSString *hex, uint8_t *bytes, size_t len) {
     return true;
 }
 
+static bool same_sfdp_table(const RtkSfdpTable *a, const RtkSfdpTable *b) {
+    return !memcmp(a->raw_header, b->raw_header, sizeof(a->raw_header)) &&
+           a->raw_data_len == b->raw_data_len && !memcmp(a->raw_data, b->raw_data, a->raw_data_len);
+}
+
+/* Older reports contain just the header and BFPT, or no SFDP capture at all. */
+static bool read_saved_sfdp(NSDictionary *metadata, uint32_t capacity, RtkSfdpInfo *sf) {
+    id supported = metadata[@"sfdp_supported"];
+    NSString *header_hex = metadata[@"sfdp_header_hex"];
+    NSString *bfpt_hex = metadata[@"sfdp_bfpt_hex"];
+    NSArray *tables = metadata[@"sfdp_tables"];
+    if (!supported && !header_hex && !bfpt_hex && !tables) return false;
+    if (![supported isEqual:@YES] && ![supported isEqual:@NO])
+        @throw @"Invalid saved SFDP support flag.";
+
+    uint8_t header[16];
+    memset(header, 0xff, sizeof(header));
+    if ((header_hex || [supported isEqual:@YES]) && !read_hex(header_hex, header, sizeof(header)))
+        @throw @"Invalid saved SFDP header.";
+    if ([supported isEqual:@NO]) {
+        if (bfpt_hex || tables || rtk_flash_parse_sfdp(header, NULL, 0, sf) || sf->supported)
+            @throw @"Saved SFDP support flag conflicts with the supplied tables or header.";
+        return true;
+    }
+
+    uint8_t bfpt[sizeof(sf->raw_bfpt)];
+    size_t length = MIN((size_t)header[11] * 4u, sizeof(bfpt));
+    if (!length || !read_hex(bfpt_hex, bfpt, length) ||
+        rtk_flash_parse_sfdp(header, bfpt, length, sf) || !sf->supported || sf->raw_bfpt_len != length ||
+        (sf->density_bytes && sf->density_bytes != capacity))
+        @throw @"Saved SFDP table is invalid or conflicts with the dump capacity.";
+    if (metadata[@"sfdp_header_count"] && ![metadata[@"sfdp_header_count"] isEqual:@(sf->header_count)])
+        @throw @"Invalid saved SFDP header count.";
+    if (!tables) return true;
+    if (![tables isKindOfClass:NSArray.class] || tables.count != MIN(sf->header_count, RTK_SFDP_MAX_TABLES))
+        @throw @"Invalid saved SFDP parameter table count.";
+
+    for (NSUInteger i = 0; i < tables.count; ++i) {
+        NSDictionary *entry = tables[i];
+        uint8_t ph[8];
+        RtkSfdpTable t;
+        if (![entry isKindOfClass:NSDictionary.class] || !read_hex(entry[@"header_hex"], ph, sizeof(ph)) ||
+            !rtk_sfdp_parse_table_header(ph, &t) || !t.dwords)
+            @throw @"Invalid saved SFDP parameter header.";
+        t.raw_data_len = MIN((size_t)t.dwords * 4u, sizeof(t.raw_data));
+        if (!read_hex(entry[@"data_hex"], t.raw_data, t.raw_data_len))
+            @throw @"Invalid or incomplete saved SFDP parameter data.";
+        if (i == 0 && !same_sfdp_table(&sf->tables[0], &t))
+            @throw @"Saved SFDP differs between the BFPT and the first parameter table.";
+        sf->tables[i] = t;
+    }
+    sf->table_count = tables.count;
+    return true;
+}
+
 static uint32_t offline_erase_unit(NSString *dump, NSString *status_path, NSString *hash,
                                    uint32_t capacity, const RtkFlashProfile *marked,
                                    NSMutableDictionary *report) {
@@ -463,48 +142,54 @@ static uint32_t offline_erase_unit(NSString *dump, NSString *status_path, NSStri
             @throw @"The adjacent backup report does not match the supplied dump.";
         break;
     }
-    NSDictionary *metadata = status_path ? read_report(status_path) : manifest;
-    if (status_path) {
-        if (![metadata[@"command"] isEqual:@"status"] || ![metadata[@"success"] isEqual:@YES] ||
-            ![metadata[@"capacity_bytes"] isEqual:@(capacity)])
-            @throw @"Expected a successful status report of matching capacity.";
+    NSDictionary *status = status_path ? read_report(status_path) : nil;
+    if (status && (![status[@"command"] isEqual:@"status"] || ![status[@"success"] isEqual:@YES] ||
+                   ![status[@"capacity_bytes"] isEqual:@(capacity)]))
+        @throw @"Expected a successful status report of matching capacity.";
+    NSDictionary *metadata = status ?: manifest;
+    uint8_t id_bytes[3];
+    if (metadata && (!read_hex(metadata[@"jedec_id"], id_bytes, sizeof(id_bytes)) ||
+                     rtk_flash_classify(id_bytes, NULL) != capacity ||
+                     (marked && memcmp(marked->jedec, id_bytes, sizeof(id_bytes)))))
+        @throw @"Reported JEDEC ID conflicts with the dump capacity or marked chip.";
+    if (status) {
         report[@"status_identity_matched"] = @NO;
         if (manifest) {
-            id md = manifest[@"display"], sd = metadata[@"display"];
-            uint8_t edid_digest[32];
+            id md = manifest[@"display"], sd = status[@"display"];
+            uint8_t backup_edid[32], status_edid[32], backup_id[3];
             if (![md isKindOfClass:NSDictionary.class] || ![sd isKindOfClass:NSDictionary.class] ||
-                !read_hex(md[@"edid_sha256"], edid_digest, sizeof(edid_digest)) ||
-                ![md[@"edid_sha256"] isEqual:sd[@"edid_sha256"]] ||
-                ![manifest[@"jedec_id"] isEqual:metadata[@"jedec_id"]])
+                !read_hex(md[@"edid_sha256"], backup_edid, sizeof(backup_edid)) ||
+                !read_hex(sd[@"edid_sha256"], status_edid, sizeof(status_edid)) ||
+                memcmp(backup_edid, status_edid, sizeof(backup_edid)) ||
+                !read_hex(manifest[@"jedec_id"], backup_id, sizeof(backup_id)) ||
+                memcmp(backup_id, id_bytes, sizeof(backup_id)))
                 @throw @"Status report identity differs from the verified dump report.";
-            if ([manifest[@"sfdp_supported"] isEqual:@YES] &&
-                (![metadata[@"sfdp_supported"] isEqual:@YES] ||
-                 ![manifest[@"sfdp_header_hex"] isEqual:metadata[@"sfdp_header_hex"]] ||
-                 ![manifest[@"sfdp_bfpt_hex"] isEqual:metadata[@"sfdp_bfpt_hex"]]))
-                @throw @"Status report SFDP differs from the verified dump report.";
             report[@"status_identity_matched"] = @YES;
         }
     }
-    uint8_t id_bytes[3];
-    if (metadata && (!read_hex(metadata[@"jedec_id"], id_bytes, 3) ||
-                     rtk_flash_classify(id_bytes, NULL) != capacity ||
-                     (marked && memcmp(marked->jedec, id_bytes, 3))))
-        @throw @"Reported JEDEC ID conflicts with the dump capacity or marked chip.";
-    if ([metadata[@"sfdp_supported"] isEqual:@YES]) {
-        uint8_t header[16], bfpt[64];
-        RtkSfdpInfo sf;
-        if (!read_hex(metadata[@"sfdp_header_hex"], header, sizeof(header)))
-            @throw @"Invalid saved SFDP header.";
-        size_t length = MIN((size_t)header[11] * 4u, sizeof(bfpt));
-        if (!read_hex(metadata[@"sfdp_bfpt_hex"], bfpt, length) ||
-            rtk_flash_parse_sfdp(header, bfpt, length, &sf) || !sf.supported ||
-            (sf.density_bytes && sf.density_bytes != capacity))
-            @throw @"Saved SFDP table is invalid or conflicts with the dump capacity.";
-        uint32_t unit = rtk_sfdp_uniform_erase20(&sf, capacity);
-        if (marked && !rtk_flash_marking_fits(marked, &sf, capacity))
+
+    RtkSfdpInfo backup_sf, status_sf;
+    bool have_backup = read_saved_sfdp(manifest, capacity, &backup_sf);
+    bool have_status = read_saved_sfdp(status, capacity, &status_sf);
+    if (have_backup && have_status) {
+        if (backup_sf.supported != status_sf.supported ||
+            (manifest[@"sfdp_header_hex"] && status[@"sfdp_header_hex"] &&
+             memcmp(backup_sf.raw_header, status_sf.raw_header, sizeof(backup_sf.raw_header))))
+            @throw @"Status report SFDP differs from the verified dump report.";
+        for (size_t i = 0; i < MIN(backup_sf.table_count, status_sf.table_count); ++i)
+            if (!same_sfdp_table(&backup_sf.tables[i], &status_sf.tables[i]))
+                @throw @"Status report SFDP differs from the verified dump report.";
+    }
+
+    if (have_backup || have_status) {
+        bool use_backup = have_backup && (!have_status || backup_sf.table_count > status_sf.table_count ||
+                                          (manifest[@"sfdp_header_hex"] && !status[@"sfdp_header_hex"]));
+        const RtkSfdpInfo *sf = use_backup ? &backup_sf : &status_sf;
+        if (marked && !rtk_flash_marking_fits(marked, sf, capacity))
             @throw @"Marked profile conflicts with the saved SFDP.";
+        uint32_t unit = rtk_sfdp_uniform_erase20(sf, capacity);
         if (unit) {
-            report[@"geometry_source"] = status_path ? @"status_report" : @"backup_report";
+            report[@"geometry_source"] = use_backup ? @"backup_report" : @"status_report";
             return unit;
         }
     }
@@ -560,7 +245,8 @@ static void usage(FILE *out) {
           "Options:\n"
           "  --status-report file.json use a saved status with an offline dump\n"
           "  --chip-model PART         fallback for a chip with an independently known marking\n"
-          "                            MX25L1605, MX25L1605D, W25Q16DV, W25Q16JV-IQ, GD25Q16C\n"
+          "                            MX25L1605, MX25L1605D, MX25L1606E, MX25V16066, MX25V1606F,\n"
+          "                            W25Q16DV, W25Q16JV-IQ, GD25Q16C\n"
           "  --read-chunk 128          read block size (1..256, decimal)\n"
           "  --write-chunk 128         page program chunk (1..256, decimal)\n"
           "  --delay-us 200            delay before I2C transfer (0..100000)\n"
@@ -1112,7 +798,6 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
 
                             if (rtk_flash_protect(&session))
                                 @throw [NSString stringWithUTF8String:session.error];
-                            report[@"protection_restored"] = @YES;
                             printf("Flash complete and verified (%u sectors updated).\nSHA-256: %s\n",
                                    stats.sectors_verified, merged_sha.UTF8String);
                             exit_code = 0;
@@ -1157,7 +842,7 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
         report[@"i2c_bytes_written"] = @(native.written_bytes);
         report[@"service_reopens_after_reset"] = @(native.service_reopens);
         if (native.last_error[0]) report[@"last_transport_error"] = [NSString stringWithUTF8String:native.last_error];
-        if (backup_fd >= 0) { fsync(backup_fd); close(backup_fd); }
+        close_partial_file(backup_fd, backup_partial);
         if (trace) fclose(trace);
         if (native.service) CFRelease(native.service);
         if (native.identity) CFRelease(native.identity);

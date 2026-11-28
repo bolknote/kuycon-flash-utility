@@ -1,10 +1,13 @@
 """Exercise both CLI entry points with a simulated display and transport."""
+from copy import deepcopy
 import fcntl
 import hashlib
 import json
 import os
 import pty
 from pathlib import Path
+import resource
+import signal
 import stat
 import subprocess
 import tempfile
@@ -175,6 +178,24 @@ class TestFlashCLI(unittest.TestCase):
             status.update(sfdp_bfpt_hex='00' + meta['sfdp_bfpt_hex'][2:])
             status_file.write_text(json.dumps(status))
             self.assertIn(b'SFDP differs', run_bin(TEST_FLASH, *args).stderr)
+            # Differing second (vendor) SFDP table between dump and status is rejected.
+            status.update(sfdp_bfpt_hex=meta['sfdp_bfpt_hex'])
+            bad_tables = json.loads(json.dumps(meta['sfdp_tables']))
+            bad_tables[1]['data_hex'] = '00360027' + bad_tables[1]['data_hex'][8:]
+            status['sfdp_tables'] = bad_tables
+            status_file.write_text(json.dumps(status))
+            self.assertIn(b'SFDP differs', run_bin(TEST_FLASH, *args).stderr)
+            # Explicit sfdp_supported=false in dump conflicts with sfdp_supported=true in status.
+            no_sfdp_meta = dict(legacy, sfdp_supported=False, sfdp_header_hex='ff' * 16)
+            sidecar.write_text(json.dumps(no_sfdp_meta))
+            status['sfdp_tables'] = meta['sfdp_tables']
+            status_file.write_text(json.dumps(status))
+            self.assertIn(b'SFDP differs', run_bin(TEST_FLASH, *args).stderr)
+            # SFDP-requiring --chip-model MX25V1606F conflicts with sfdp_supported=false dump.
+            bad_model = run_bin(TEST_FLASH, '--cli', 'plan', str(image), '--from-dump', str(dump),
+                                '--chip-model', 'MX25V1606F')
+            self.assertEqual(bad_model.returncode, 2)
+            self.assertIn(b'conflicts with the saved SFDP', bad_model.stderr)
             meta['sha256'] = '1' * 64
             sidecar.write_text(json.dumps(meta))
             bad = run_bin(TEST_FLASH, '--cli', 'plan', str(image), '--from-dump', str(dump))
@@ -270,6 +291,123 @@ class TestFlashCLI(unittest.TestCase):
                                  '--from-dump', str(cur_path), '--chip-model', model, '--report', str(rep))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(rep.read_text())['erase_bytes_planned'], amount)
+
+
+class TestSavedSFDP(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.dump = self.root / 'dump.bin'
+        result = run_bin(TEST_MAIN, '--cli', 'dump', '--output', str(self.dump))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.sidecar = self.root / 'dump.bin.json'
+        self.manifest = json.loads(self.sidecar.read_bytes())
+        self.image = self.root / 'candidate.bin'
+        self.image.write_bytes(self.dump.read_bytes())
+
+    def plan(self, manifest, model=None, status=None):
+        self.sidecar.write_text(json.dumps(manifest))
+        path = self.root / 'plan.json'
+        path.unlink(missing_ok=True)
+        args = ['--cli', 'plan', str(self.image), '--from-dump', str(self.dump), '--report', str(path)]
+        if model:
+            args.extend(['--chip-model', model])
+        if status is not None:
+            status_file = self.root / 'status.json'
+            status_file.write_text(json.dumps(dict(status, command='status')))
+            args.extend(['--status-report', str(status_file)])
+        result = run_bin(TEST_FLASH, *args)
+        report = json.loads(path.read_bytes())
+        self.assertFalse(report['entry_attempted'])
+        self.assertEqual(report['i2c_writes'], 0)
+        return result, report
+
+    def test_malformed_parameter_tables_fail_offline_planning(self):
+        tables = self.manifest['sfdp_tables']
+        for label, bad in [
+            ('invalid hex', [tables[0], dict(tables[1], data_hex='zz' * 16)]),
+            ('short data', [tables[0], dict(tables[1], data_hex='00')]),
+            ('bad header', [tables[0], dict(tables[1], header_hex='bad')]),
+            ('out-of-range table', [tables[0], dict(tables[1], header_hex='c2000104ffffffff')]),
+            ('zero-length table', [tables[0], dict(tables[1], header_hex='c2000100600000ff', data_hex='')]),
+            ('invalid entry', [tables[0], None]),
+            ('missing entry', [tables[0]]),
+            ('wrong type', {}),
+            ('wrong basic table', [dict(tables[0], data_hex='00' * 36), tables[1]]),
+        ]:
+            with self.subTest(label):
+                damaged = dict(self.manifest, sfdp_tables=bad)
+                for backup, status in [(damaged, None), (self.manifest, damaged), (damaged, self.manifest)]:
+                    result, report = self.plan(backup, status=status)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn('SFDP', report['error'])
+        for support_flag in [False, 'invalid', None]:
+            with self.subTest(support_flag=support_flag):
+                result, report = self.plan(dict(self.manifest, sfdp_supported=support_flag))
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('SFDP', report['error'])
+
+    def test_legacy_and_full_reports_use_the_richer_evidence_in_either_direction(self):
+        full = self.manifest
+        legacy = {k: v for k, v in full.items() if k not in ('sfdp_tables', 'sfdp_header_count')}
+        for backup, status, source in [(full, legacy, 'backup_report'), (legacy, full, 'status_report')]:
+            with self.subTest(source):
+                result, report = self.plan(backup, 'MX25V1606F', status)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(report['erase_unit_bytes'], 4096)
+                self.assertEqual(report['geometry_source'], source)
+                self.assertTrue(report['status_identity_matched'])
+                result, report = self.plan(backup, 'MX25V16066', status)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('conflicts with the saved SFDP', report['error'])
+        # Displays of the same raw bytes may use different hex case or annotations.
+        equivalent = deepcopy(full)
+        equivalent['sfdp_tables'][1]['data_hex'] = full['sfdp_tables'][1]['data_hex'].upper()
+        equivalent['sfdp_tables'][1].pop('offset_hex')
+        result, _ = self.plan(full, 'MX25V1606F', equivalent)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The basic table is present in both formats and must agree byte for byte.
+        different = dict(legacy, sfdp_bfpt_hex=legacy['sfdp_bfpt_hex'][:-2] + 'fe')
+        for backup, status in [(full, different), (different, full)]:
+            result, report = self.plan(backup, status=status)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('SFDP differs', report['error'])
+        without_sfdp = {k: v for k, v in full.items() if not k.startswith('sfdp_')}
+        result, report = self.plan(full, status=without_sfdp)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(report['geometry_source'], 'backup_report')
+
+
+class TestPartialFiles(unittest.TestCase):
+    def test_short_first_write_keeps_only_nonempty_partial_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = root / 'image.bin'
+            result = run_bin(TEST_MAIN, '--cli', 'dump', '--output', str(image))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for tool, command in [(TEST_MAIN, ['dump', '--output']),
+                                  (TEST_FLASH, [str(image), '--confirm-flash', '--backup'])]:
+                for size in (0, 64):
+                    with self.subTest(tool=tool.name, size=size):
+                        def limit_file_size():
+                            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+                            resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))
+
+                        output = root / f'{tool.name}-{size}.bin'
+                        result = subprocess.run([tool, '--cli', *command, output], cwd=root,
+                                                stdin=subprocess.DEVNULL, capture_output=True,
+                                                preexec_fn=limit_file_size, timeout=10,
+                                                env=dict(os.environ, LLVM_PROFILE_FILE=os.devnull))
+                        self.assertEqual(result.returncode, 6, result.stderr)
+                        self.assertIn(b'File write:' if tool == TEST_MAIN else
+                                      b'Could not save verified pre-flash backup', result.stderr)
+                        self.assertFalse(output.exists())
+                        partial = Path(str(output) + '.partial')
+                        if size:
+                            self.assertEqual(partial.stat().st_size, size)
+                        else:
+                            self.assertFalse(partial.exists())
 
 
 class TestSimulatedDisplayCLI(unittest.TestCase):
