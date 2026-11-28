@@ -1,0 +1,21 @@
+# Track only the distributable source, tests and verified findings.
+/*
+!/.gitignore
+!/README.md
+!/docs/
+/docs/*
+!/docs/g32x-hardware-results.txt
+!/docs/ddc-ci.md
+!/utility/
+/utility/*
+!/utility/Makefile
+!/utility/README.txt
+!/utility/src/
+!/utility/tests/
+/utility/src/*
+!/utility/src/*.c
+!/utility/src/*.h
+!/utility/src/*.m
+/utility/tests/*
+!/utility/tests/*.py
+!/utility/tests/*.c
