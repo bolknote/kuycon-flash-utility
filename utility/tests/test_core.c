@@ -602,11 +602,19 @@ UTEST(recover, explicit_recovery_behaviour_and_no_double_reset) {
     UT_ASSERT(!s.entry_attempted && s.recover_attempted && s.reset_confirmed);
     unsigned reads_after_recovery = m.reads;
     UT_ASSERT_EQ_INT(rtk_enter(&s), -1);
+    UT_ASSERT_EQ_INT(rtk_recover(&s), -1);
+    UT_ASSERT_STR_CONTAINS(s.error, "already used");
     UT_ASSERT_EQ_U64(m.reads, reads_after_recovery);
     UT_ASSERT_EQ_U64(m.entries, 0);
     UT_ASSERT(!(m.regs[0x6f] & 0x80));
     UT_ASSERT_EQ_INT(rtk_finish(&s), 0);
     UT_ASSERT_EQ_U64(m.resets, 1);
+
+    /* Entered session cannot call rtk_recover(). */
+    setup(&m, &s); UT_ASSERT_EQ_INT(rtk_enter(&s), 0);
+    UT_ASSERT_EQ_INT(rtk_recover(&s), -1);
+    UT_ASSERT_STR_CONTAINS(s.error, "already used");
+    UT_ASSERT_EQ_INT(rtk_finish(&s), 0);
 
     /* Stuck recover followed by rtk_finish must NOT double-reset. */
     setup(&m, &s); m.regs[0x6f] = 0x81; m.reset_stuck = true;

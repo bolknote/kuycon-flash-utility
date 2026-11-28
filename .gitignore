@@ -5,6 +5,7 @@
 *.bin
 *.partial
 *.bin.json
+*.bin.flash.json
 *.trace.jsonl
 
 # Build and OS artifacts

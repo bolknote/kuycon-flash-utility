@@ -14,6 +14,8 @@
 #include <time.h>
 #include <unistd.h>
 #include "rtk_read.h"
+#include "host_safety.h"
+#include "sfdp_report.h"
 
 typedef CFTypeRef (*AVCreate)(CFAllocatorRef, io_service_t);
 typedef IOReturn (*AVEdid)(CFTypeRef, CFDataRef *);
@@ -39,7 +41,6 @@ static IOReturn (*test_pm_release_fn)(IOPMAssertionID);
 static int (*test_renamex_np_fn)(const char *, const char *, unsigned int);
 static int (*test_link_fn)(const char *, const char *);
 static int (*test_unlink_fn)(const char *);
-static NSString *test_lock_directory;
 static bool test_skip_sigaction;
 #endif
 
@@ -82,12 +83,6 @@ static IOReturn pm_release_assertion(IOPMAssertionID assertion_id) {
 }
 static bool was_cancelled(void *context) { (void)context; return interrupted != 0; }
 
-static NSString *hex_data(const void *bytes, size_t count) {
-    const uint8_t *p = bytes;
-    NSMutableString *s = [NSMutableString stringWithCapacity:count * 2];
-    for (size_t i = 0; i < count; ++i) [s appendFormat:@"%02x", p[i]];
-    return s;
-}
 static NSString *sha_data(NSData *data) {
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
@@ -179,21 +174,22 @@ static NSArray<NSDictionary *> *displays(void) {
         if (location) CFRelease(location);
         if (external) {
             uint64_t rid = 0;
-            IORegistryEntryGetRegistryEntryID(object, &rid);
-            CFTypeRef av = av_create(kCFAllocatorDefault, object);
-            CFDataRef edid = NULL;
-            IOReturn status = av ? av_edid(av, &edid) : kIOReturnNotOpen;
-            NSMutableDictionary *info = [@{@"service_id": [NSString stringWithFormat:@"0x%llx", (unsigned long long)rid],
-                                            @"registry_id": @(rid), @"ioav_openable": (av != NULL ? @YES : @NO),
-                                            @"edid_status": [NSString stringWithFormat:@"0x%08x", status]} mutableCopy];
-            io_string_t registry_path;
-            if (IORegistryEntryGetPath(object, kIOServicePlane, registry_path) == KERN_SUCCESS)
-                info[@"registry_path"] = [NSString stringWithUTF8String:registry_path];
-            if (!status && edid && CFGetTypeID(edid) == CFDataGetTypeID())
-                [info addEntriesFromDictionary:describe_edid((__bridge NSData *)edid)];
-            if (edid) CFRelease(edid);
-            if (av) CFRelease(av);
-            [result addObject:info];
+            if (IORegistryEntryGetRegistryEntryID(object, &rid) == KERN_SUCCESS && rid != 0) {
+                CFTypeRef av = av_create(kCFAllocatorDefault, object);
+                CFDataRef edid = NULL;
+                IOReturn status = av ? av_edid(av, &edid) : kIOReturnNotOpen;
+                NSMutableDictionary *info = [@{@"service_id": [NSString stringWithFormat:@"0x%llx", (unsigned long long)rid],
+                                                @"registry_id": @(rid), @"ioav_openable": (av != NULL ? @YES : @NO),
+                                                @"edid_status": [NSString stringWithFormat:@"0x%08x", status]} mutableCopy];
+                io_string_t registry_path;
+                if (IORegistryEntryGetPath(object, kIOServicePlane, registry_path) == KERN_SUCCESS)
+                    info[@"registry_path"] = [NSString stringWithUTF8String:registry_path];
+                if (!status && edid && CFGetTypeID(edid) == CFDataGetTypeID())
+                    [info addEntriesFromDictionary:describe_edid((__bridge NSData *)edid)];
+                if (edid) CFRelease(edid);
+                if (av) CFRelease(av);
+                [result addObject:info];
+            }
         }
         IOObjectRelease(object);
     }
@@ -216,7 +212,7 @@ static CFTypeRef open_display(NSDictionary *display) {
      * hot unplug/replug between list and open. Never fall back to another port. */
     CFDataRef edid = NULL;
     IOReturn status = av_edid(av, &edid);
-    bool matches = !status && edid &&
+    bool matches = !status && edid && CFGetTypeID(edid) == CFDataGetTypeID() &&
         [sha_data((__bridge NSData *)edid) isEqualToString:display[@"edid_sha256"]];
     if (edid) CFRelease(edid);
     if (!matches) { CFRelease(av); return NULL; }
@@ -228,6 +224,7 @@ typedef struct {
     CFTypeRef service;
     CFDictionaryRef identity;
     int registry_lock_fd;
+    int legacy_lock_fd;
     uint64_t locked_registry_id;
     useconds_t delay_us;
     FILE *trace;
@@ -237,22 +234,6 @@ typedef struct {
     char last_error[256];
 } Native;
 
-static int acquire_display_lock(NSString *key) {
-#ifdef G32X_TESTING
-    NSString *directory = test_lock_directory;
-#else
-    NSString *directory = NSTemporaryDirectory();
-#endif
-    NSString *name = [NSString stringWithFormat:@"g32x-isp-%@.lock", key];
-    NSString *path = [directory stringByAppendingPathComponent:name];
-    int fd = open(path.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
 /* Version 0.1 locks the decimal registry ID. A reset may give the same
  * connector a new ID, so acquire its lock before opening the replacement. */
 static bool open_locked_display(Native *n, NSDictionary *display) {
@@ -260,13 +241,16 @@ static bool open_locked_display(Native *n, NSDictionary *display) {
     bool reuse_lock = n->registry_lock_fd >= 0 && n->locked_registry_id == registry_id.unsignedLongLongValue;
     int fd = reuse_lock ? n->registry_lock_fd : acquire_display_lock(registry_id.stringValue);
     if (fd < 0) return false;
+    int legacy = reuse_lock ? n->legacy_lock_fd : acquire_legacy_lock(registry_id.stringValue);
+    if (legacy < 0) { if (!reuse_lock) close(fd); return false; }
     CFTypeRef service = open_display(display);
     if (!service) {
-        if (!reuse_lock) close(fd);
+        if (!reuse_lock) { close(legacy); close(fd); }
         return false;
     }
     if (n->service) CFRelease(n->service);
-    if (!reuse_lock && n->registry_lock_fd >= 0) close(n->registry_lock_fd);
+    if (!reuse_lock && n->registry_lock_fd >= 0) { close(n->legacy_lock_fd); close(n->registry_lock_fd); }
+    n->legacy_lock_fd = legacy;
     n->service = service;
     n->registry_lock_fd = fd;
     n->locked_registry_id = registry_id.unsignedLongLongValue;
@@ -357,7 +341,7 @@ typedef struct {
 
 static int dump_sink(void *context, uint32_t offset, const uint8_t *data, size_t length) {
     DumpSink *s = context;
-    if (offset != s->done || length > s->capacity - s->done) {
+    if (offset != s->done || length > RTK_MAX_CHUNK || length > s->capacity - s->done) {
         snprintf(s->error, sizeof(s->error), "Unexpected dump offset."); return -1;
     }
     if (s->pass == 1) {
@@ -396,30 +380,24 @@ static int dump_sink(void *context, uint32_t offset, const uint8_t *data, size_t
     return 0;
 }
 
-static bool has_marker(NSData *data, const char *marker) {
-    NSData *m = [NSData dataWithBytes:marker length:strlen(marker)];
-    return [data rangeOfData:m options:0 range:NSMakeRange(0, data.length)].location != NSNotFound;
-}
-static NSArray *output_path_key(NSString *path) {
-    NSURL *url = [NSURL fileURLWithPath:path];
-    NSURL *parent = url.URLByDeletingLastPathComponent;
-    struct stat directory;
-    if (stat(parent.fileSystemRepresentation, &directory) != 0) return nil;
-    if (!S_ISDIR(directory.st_mode)) { errno = ENOTDIR; return nil; }
-
-    // The output may not exist yet. Identify the directory by inode so that
-    // paths through different symlinks use the same volume's naming rules.
-    NSString *name = url.lastPathComponent.decomposedStringWithCanonicalMapping;
-    if (pathconf(parent.fileSystemRepresentation, _PC_CASE_SENSITIVE) <= 0) {
-        name = [name stringByFoldingWithOptions:NSCaseInsensitiveSearch
-                                        locale:[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"]];
-    }
-    return @[@(directory.st_dev), @(directory.st_ino), name];
-}
 static bool valid_file_arg(NSString *raw) {
     if (!raw || raw.length == 0 || [raw hasSuffix:@"/"]) return false;
+    if ([raw isEqualToString:@"~"] || [raw hasPrefix:@"~/"]) return false;
     NSString *base = raw.lastPathComponent;
     return ![base isEqualToString:@"."] && ![base isEqualToString:@".."] && ![base isEqualToString:@"/"];
+}
+static bool parse_u64(const char *text, bool allow_hex, unsigned long long *out) {
+    if (!text || text[0] < '0' || text[0] > '9') return false;
+    int base = 10;
+    if (allow_hex && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        if (!text[2]) return false;
+        base = 16;
+    }
+    char *end = NULL; errno = 0;
+    unsigned long long v = strtoull(text, &end, base);
+    if (errno || !end || *end) return false;
+    *out = v;
+    return true;
 }
 static int publish_dump(NSString *partial, NSString *output, NSMutableDictionary *report) {
     const char *src = partial.fileSystemRepresentation;
@@ -449,10 +427,11 @@ static int publish_dump(NSString *partial, NSString *output, NSMutableDictionary
 static void usage(FILE *out) {
     fputs("g32x-dump 0.1 — Kuycon G32X flash reader (Apple Silicon, macOS 13+)\n"
           "\n"
+          "  g32x-dump                 back up the display to a new file\n"
           "  g32x-dump list\n"
           "  g32x-dump probe [--service 0xID] [--report probe.json]\n"
           "  g32x-dump id    [--service 0xID] [--report id.json]\n"
-          "  g32x-dump dump  [--service 0xID] --output G32X-backup.bin\n"
+          "  g32x-dump dump  [--service 0xID] [--output G32X-backup.bin]\n"
           "  g32x-dump recover [--service 0xID]\n"
           "\n"
           "Common options: --delay-us 200; --trace trace.jsonl\n"
@@ -466,14 +445,15 @@ static void usage(FILE *out) {
 }
 
 static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "help")) { usage(stdout); return 0; }
-    if (!strcmp(argv[1], "--version")) { puts("g32x-dump 0.1"); return 0; }
-    NSString *command = [NSString stringWithUTF8String:argv[1]];
+    if (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "help"))) { usage(stdout); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "--version")) { puts("g32x-dump 0.1"); return 0; }
+    bool implicit_dump = argc <= 1 || argv[1][0] == '-';
+    NSString *command = implicit_dump ? @"dump" : [NSString stringWithUTF8String:argv[1]];
     if (!command || ![@[@"list", @"probe", @"id", @"dump", @"recover"] containsObject:command]) {
         usage(stderr); return 2;
     }
     NSMutableDictionary<NSString *, NSString *> *options = [NSMutableDictionary new];
-    for (int i = 2; i < argc; ++i) {
+    for (int i = implicit_dump ? 1 : 2; i < argc; ++i) {
         NSString *key = [NSString stringWithUTF8String:argv[i]];
         if (!key || ![@[@"--service", @"--output", @"--report", @"--chunk", @"--delay-us", @"--trace"] containsObject:key] || i+1 >= argc || options[key]) {
             fprintf(stderr, "Invalid or duplicate option: %s\n", argv[i]); return 2;
@@ -486,40 +466,37 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
     }
     bool is_list = [command isEqualToString:@"list"];
     bool is_dump = [command isEqualToString:@"dump"];
-    if ((is_dump && !options[@"--output"]) ||
-        (!is_dump && (options[@"--output"] || options[@"--chunk"])) ||
+    if ((!is_dump && (options[@"--output"] || options[@"--chunk"])) ||
         (is_list && (options[@"--service"] || options[@"--delay-us"] || options[@"--trace"]))) {
         usage(stderr); return 2;
     }
     size_t chunk = 128;
     useconds_t delay = 200;
+    uint64_t service_filter = 0;
     for (NSString *key in @[@"--chunk", @"--delay-us", @"--service"]) {
         if (!options[key]) continue;
-        const char *text = options[key].UTF8String;
-        if (text[0] < '0' || text[0] > '9') {
-            fprintf(stderr, "Invalid value for %s\n", key.UTF8String); return 2;
-        }
-        char *end = NULL; errno = 0;
-        unsigned long long n = strtoull(text, &end, 0);
-        if (errno || !end || *end ||
+        bool is_service = [key isEqualToString:@"--service"];
+        unsigned long long n = 0;
+        if (!parse_u64(options[key].UTF8String, is_service, &n) ||
             ([key isEqualToString:@"--chunk"] && (n < 1 || n > RTK_MAX_CHUNK)) ||
             ([key isEqualToString:@"--delay-us"] && n > 100000) ||
-            ([key isEqualToString:@"--service"] && n == 0)) {
+            (is_service && n == 0)) {
             fprintf(stderr, "Invalid value for %s\n", key.UTF8String); return 2;
         }
         if ([key isEqualToString:@"--chunk"]) chunk = (size_t)n;
         if ([key isEqualToString:@"--delay-us"]) delay = (useconds_t)n;
+        if (is_service) service_filter = (uint64_t)n;
     }
     for (NSString *key in @[@"--output", @"--report", @"--trace"]) {
         if (options[key] && !valid_file_arg(options[key])) {
             fprintf(stderr, "Invalid file path for %s\n", key.UTF8String); return 2;
         }
     }
-    NSString *output = [options[@"--output"] stringByStandardizingPath];
+    NSString *output = options[@"--output"] ?: (is_dump ? default_backup_path() : nil);
     NSString *partial = output ? [output stringByAppendingString:@".partial"] : nil;
-    NSString *report_path = [options[@"--report"] stringByStandardizingPath];
+    NSString *report_path = options[@"--report"];
     if (is_dump && !report_path) report_path = [output stringByAppendingString:@".json"];
-    NSString *trace_path = [options[@"--trace"] stringByStandardizingPath];
+    NSString *trace_path = options[@"--trace"];
     NSMutableSet<NSArray *> *used_paths = [NSMutableSet new];
     for (NSString *p in @[output ?: @"", partial ?: @"", report_path ?: @"", trace_path ?: @""]) {
         if (p.length == 0) continue;
@@ -540,6 +517,7 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
     if (report_path && (report_fd = reserve_file(report_path)) < 0) {
         fprintf(stderr, "Could not create report %s: %s\n", report_path.fileSystemRepresentation, strerror(errno)); return 6;
     }
+    if (is_dump) fprintf(stderr, "Backup: %s\nReport: %s\n", output.fileSystemRepresentation, report_path.fileSystemRepresentation);
     NSMutableDictionary *report = [@{@"tool_version": @"0.1", @"command": command, @"started_utc": utc_now(),
                                     @"i2c_address_7bit": @74, @"flash_mutation_commands_available": @NO,
                                     @"success": @NO} mutableCopy];
@@ -563,8 +541,7 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                 if (![d[@"edid_valid"] boolValue] || ![d[@"ioav_openable"] boolValue] ||
                     ![d[@"name"] localizedCaseInsensitiveContainsString:@"G32X"] ||
                     ![d[@"manufacturer"] isEqualToString:@"KUY"]) continue;
-                if (options[@"--service"] && [d[@"registry_id"] unsignedLongLongValue] !=
-                    strtoull(options[@"--service"].UTF8String, NULL, 0)) continue;
+                if (service_filter && [d[@"registry_id"] unsignedLongLongValue] != service_filter) continue;
                 [matches addObject:d];
             }
             if (matches.count != 1) @throw @"Could not select a unique Kuycon G32X. Run list and specify --service if multiple units are connected. Use Terminal outside the sandbox.";
@@ -575,6 +552,8 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
             NSString *lock_hash = sha_data([lock_key dataUsingEncoding:NSUTF8StringEncoding]);
             lock_fd = acquire_display_lock([lock_hash substringToIndex:16]);
             if (lock_fd < 0) @throw @"Another instance is using this display or the lock is unavailable.";
+            if (![command isEqualToString:@"probe"] && display_has_pending_image(pending_paths(target, lock_hash)))
+                @throw @"An unfinished flash update blocks automatic restart. See its backup and report.";
             if (!open_locked_display(&native, target))
                 @throw @"Could not lock the display service or verify its EDID.";
             native.identity = (CFDictionaryRef)CFRetain((__bridge CFDictionaryRef)target);
@@ -653,12 +632,11 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                         @throw [NSString stringWithUTF8String:session.error];
                     if (single.used != 256 || block.used != 256 || memcmp(single.bytes, block.bytes, 256))
                         @throw @"Byte and block reads differ for the first 256 bytes. Full dump did not start.";
-                    bool nonuniform = false;
-                    for (size_t j = 1; j < 256; ++j) if (single.bytes[j] != single.bytes[0]) nonuniform = true;
-                    if (!nonuniform) @throw @"The first 256 bytes are uniform. Could not validate the read; full dump did not start.";
+                    if (!varied_sample(single.bytes, 256)) @throw @"The first 256 bytes are uniform. Could not validate the read; full dump did not start.";
                     report[@"single_byte_vs_block_read_verified"] = @YES;
                     report[@"first_256_sha256"] = sha_data([NSData dataWithBytes:single.bytes length:256]);
                     NSMutableData *image = [NSMutableData dataWithLength:flash.capacity];
+                    if (!image) { exit_code = 6; @throw @"Out of memory allocating dump buffer."; }
                     DumpSink sink = {.fd = dump_fd, .capacity = flash.capacity, .image = image.mutableBytes};
                     NSString *first_hash = nil;
                     for (unsigned pass = 1; pass <= 2; ++pass) {
@@ -682,7 +660,7 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                         }
                     }
                     report[@"two_full_reads_identical"] = @YES;
-                    bool plausible = has_marker(image, "Kuycon G32X") && has_marker(image, "RTD2738");
+                    bool plausible = g32x_markers(image);
                     report[@"g32x_firmware_markers_found"] = @(plausible);
                     if (!plausible) @throw @"Reads agree but the G32X/RTD2738 markers are missing. Data retained in .partial for analysis.";
                     if (fsync(dump_fd)) { exit_code = 6; @throw @"Could not synchronize the dump to disk."; }
@@ -692,8 +670,17 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                     }
                     report[@"dump_file"] = output;
                     report[@"dump_verified"] = @YES;
+                    RtkSfdpInfo sf;
+                    if (!rtk_read_sfdp(&session, &sf)) {
+                        report_sfdp(report, &sf);
+                    } else {
+                        /* The verified backup is already on disk. SFDP is optional metadata. */
+                        report[@"sfdp_read_error"] = session.error[0] ?
+                            [NSString stringWithUTF8String:session.error] : @"Unreadable SFDP table";
+                        fprintf(stderr, "SFDP unavailable. Offline planning can still show estimates.\n");
+                    }
                     printf("Dump saved: %s\nSHA-256: %s\n", output.fileSystemRepresentation, first_hash.UTF8String);
-                    exit_code = 0;
+                    exit_code = interrupted ? 130 : 0;
                 }
             }
         }
@@ -724,12 +711,13 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
         if (trace) fclose(trace);
         if (native.service) CFRelease(native.service);
         if (native.identity) CFRelease(native.identity);
-        if (native.registry_lock_fd >= 0) close(native.registry_lock_fd);
+        if (native.registry_lock_fd >= 0) { close(native.legacy_lock_fd); close(native.registry_lock_fd); }
         if (lock_fd >= 0) close(lock_fd);
         if (display_awake != kIOPMNullAssertionID) pm_release_assertion(display_awake);
         if (system_awake != kIOPMNullAssertionID) pm_release_assertion(system_awake);
         if (interrupted_before_cleanup) {
-            if (exit_code != 7) exit_code = 130;
+            if (exit_code != 0 && exit_code != 7) exit_code = 130;
+            else if (exit_code == 0) report[@"interrupted_during_cleanup"] = @YES;
         } else if (interrupted) {
             report[@"interrupted_during_cleanup"] = @YES;
         }

@@ -2,7 +2,7 @@ Kuycon G32X hardware verification — November 26, 2026
 
 Test system: Apple M3 Max, macOS 27.2.1. The display reported EDID name Kuycon G32X, manufacturer KUY and product ID 12838.
 
-The seven-bit ISP address 0x4A responded through IOAVService. Register 6F consistently returned 00 in normal mode. ISP entry produced a readback of 92 with bit 80 set. The JEDEC sequence returned C2 20 15 on three consecutive reads in diagnostic sessions. This identifies a Macronix MX25L-family device with 2,097,152 bytes of main flash. Its exact revision remains unknown.
+The seven-bit ISP address 0x4A responded through IOAVService. Register 6F consistently returned 00 in normal mode. ISP entry produced a readback of 92 with bit 80 set. The JEDEC sequence returned C2 20 15 on three consecutive reads in diagnostic sessions. This identifies a Macronix MX25-family device with 2,097,152 bytes of main flash. Its exact revision remains unknown.
 
 FIFO reads from port 70 using address A-1 and discarding the first byte succeeded. Bytewise and block reads matched for the first 256 bytes. The complete 2 MiB address space was read twice and compared byte by byte. Both SHA-256 digests matched.
 
@@ -20,3 +20,8 @@ The trace recorded writes to controller registers 60, 61, 64, 65, 66, 6A, 6C, 6F
 The dump contains the main address space including user settings. Separate OTP and service areas were outside its scope. The release archive local/releases/g32x-dump-macos-arm64.zip includes the executable, sources, user guide and ASan/UBSan model test results.
 
 The recorded device session confirms ISP entry and reading. The write and erase operations discussed in local/docs/g32x-isp-protocol.txt were reconstructed separately and were not tested on hardware.
+
+
+November 28, 2026 — SFDP readback
+
+The same G32X returned C2 20 15, REMS C2 14 and RES 14. SFDP 1.0 reported 2 MiB and uniform 4 KiB erase with opcode 20h. The three advertised erase types were 4 KiB (20h), 32 KiB (52h) and 64 KiB (D8h). The second parameter table at 60h identified Macronix (C2h) and contained 00360023f44ffffffec7ffffffffffff. Its voltage range and software reset flag agree with the documented MX25V1606F command set. The controller returned to normal mode after reading. The session performed no erase or programming operations.

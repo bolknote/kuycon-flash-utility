@@ -1,11 +1,13 @@
 #include "utest.h"
 #include "../src/main.m"
+#include "g32x_sfdp_fixture.h"
 
 /* --- Virtual monitor / IOAVService mock state --- */
 
 typedef struct {
     uint8_t regs[256];
     uint8_t id[3];
+    uint8_t sfdp[256];
     uint8_t *flash;
     uint32_t flash_size;
     uint32_t cursor;
@@ -150,7 +152,12 @@ static IOReturn mock_av_read(CFTypeRef service, uint32_t addr, uint32_t reg,
     }
     if (reg >= 0x67 && reg <= 0x69) {
         if (env.identify_fails) return kIOReturnIOError;
-        out[0] = env.id[reg - 0x67];
+        if (env.regs[0x61] == 0x5a) {
+            uint32_t off = env.cursor + reg - 0x68;
+            out[0] = off < sizeof(env.sfdp) ? env.sfdp[off] : 0xff;
+        } else {
+            out[0] = env.id[reg - 0x67];
+        }
         return kIOReturnSuccess;
     }
     out[0] = env.regs[reg & 0xff];
@@ -208,6 +215,7 @@ static void reset_env(void) {
     env_inventory = nil;
     env_inventory_after_reset = nil;
     memset(&env, 0, sizeof(env));
+    load_g32x_sfdp(env.sfdp);
     interrupted = 0;
     env.load_api_ok = true;
     env.open_display_ok = true;
@@ -321,6 +329,15 @@ UTEST(helpers, hex_sha_utc_markers_and_path_validation) {
     UT_ASSERT(!valid_file_arg(@"."));
     UT_ASSERT(!valid_file_arg(@".."));
     UT_ASSERT(!valid_file_arg(@"/"));
+    UT_ASSERT(!valid_file_arg(@"~"));
+    UT_ASSERT(!valid_file_arg(@"~/backup.bin"));
+
+    unsigned long long parsed = 0;
+    UT_ASSERT(parse_u64("064", false, &parsed) && parsed == 64); /* decimal, not octal */
+    UT_ASSERT(parse_u64("08", false, &parsed) && parsed == 8);
+    UT_ASSERT(!parse_u64("0x10", false, &parsed));
+    UT_ASSERT(parse_u64("0x10", true, &parsed) && parsed == 16);
+    UT_ASSERT(!parse_u64("0x", true, &parsed));
 
     UT_ASSERT([output_path_key(@"foo.bin") isEqual:output_path_key(@"./foo.bin")]);
 
@@ -463,6 +480,7 @@ UTEST(sinks, sample_sink_and_dump_sink_error_paths) {
     CC_SHA256_Init(&ds.hash);
     UT_ASSERT_EQ_INT(dump_sink(&ds, 1, buf, 4), -1);
     UT_ASSERT_STR_CONTAINS(ds.error, "Unexpected dump offset");
+    UT_ASSERT_EQ_INT(dump_sink(&ds, 0, buf, RTK_MAX_CHUNK + 1), -1);
     UT_ASSERT_EQ_INT(dump_sink(&ds, 0, buf, 32), 0);
     UT_ASSERT(!ds.file_error);
 
@@ -530,6 +548,7 @@ UTEST(transport, native_read_reconnect_and_trace_accounting) {
 
     CFRelease(n.service);
     CFRelease(n.identity);
+    close(n.legacy_lock_fd);
     close(n.registry_lock_fd);
     remove_dir(dir);
 }
@@ -557,6 +576,7 @@ UTEST(transport, replacement_service_must_hold_its_legacy_lock) {
     int released = acquire_display_lock(first_id);
     UT_ASSERT(released >= 0);
     close(released);
+    close(n.legacy_lock_fd);
     close(n.registry_lock_fd);
     CFRelease(n.service);
 }
@@ -584,7 +604,7 @@ UTEST(main_flow, load_api_display_selection_lock_and_pm_assertions) {
     env_inventory = @[make_display(0xaaaa, path, "KUY", "Kuycon G32X", true)];
     NSString *lock_hash = sha_data([path dataUsingEncoding:NSUTF8StringEncoding]);
     NSString *lock_path = [test_lock_directory stringByAppendingPathComponent:
-                           [NSString stringWithFormat:@"g32x-isp-%@.lock", [lock_hash substringToIndex:16]]];
+                           [NSString stringWithFormat:@"g32x-device-%@.lock", [lock_hash substringToIndex:16]]];
     int lfd = open(lock_path.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     UT_ASSERT(lfd >= 0);
     UT_ASSERT_EQ_INT(flock(lfd, LOCK_EX | LOCK_NB), 0);
@@ -675,6 +695,17 @@ UTEST(main_flow, probe_and_recover_commands_end_to_end) {
     UT_ASSERT([rr1[@"entry_attempted"] isEqual:@NO]);
     UT_ASSERT([rr1[@"reset_confirmed"] isEqual:@YES]);
     UT_ASSERT_EQ_INT([rr1[@"service_reopens_after_reset"] intValue], 1);
+
+    /* Recover interrupted during reset still succeeds (exit 0) if normal mode is confirmed. */
+    reset_env();
+    env.regs[0x6f] = 0x92;
+    env.cancel_on_reset_write = true;
+    NSString *rec_int = [dir stringByAppendingPathComponent:@"rec_int.json"];
+    UT_ASSERT_EQ_INT(run_main_quiet(@[@"recover", @"--report", rec_int]), 0);
+    NSDictionary *ri = read_json(rec_int);
+    UT_ASSERT([ri[@"success"] isEqual:@YES]);
+    UT_ASSERT([ri[@"reset_confirmed"] isEqual:@YES]);
+    UT_ASSERT([ri[@"interrupted_during_cleanup"] isEqual:@YES]);
 
     /* Recover when stuck -> exit 7 and ONLY ONE reset (no double reset in @finally). */
     reset_env();
@@ -854,8 +885,39 @@ UTEST(main_flow, dump_error_and_cancellation_paths) {
     remove_dir(dir);
 }
 
+UTEST(paths, system_lock_root_is_independent_of_tmpdir) {
+    NSString *fixture = test_lock_directory;
+    NSString *original = NSProcessInfo.processInfo.environment[@"TMPDIR"];
+    test_lock_directory = nil;
+    setenv("TMPDIR", "/tmp/g32x-a", 1);
+    NSString *a = shared_lock_directory();
+    setenv("TMPDIR", "/tmp/g32x-b", 1);
+    NSString *b = shared_lock_directory();
+    if (original) setenv("TMPDIR", original.fileSystemRepresentation, 1);
+    else unsetenv("TMPDIR");
+    test_lock_directory = fixture;
+    UT_ASSERT([a isEqualToString:@"/private/tmp"] && [b isEqualToString:a]);
+}
+
+static long unknown_case(const char *path, int option) { (void)path; (void)option; return -1; }
+
+UTEST(paths, unknown_case_rules_reject_colliding_outputs_before_creation) {
+    reset_env();
+    NSString *dir = make_temp_dir();
+    NSString *out = [dir stringByAppendingPathComponent:@"Backup.bin"];
+    NSString *report = [dir stringByAppendingPathComponent:@"BACKUP.BIN"];
+    test_case_sensitivity = unknown_case;
+    int rc = run_main_quiet(@[@"dump", @"--output", out, @"--report", report]);
+    test_case_sensitivity = NULL;
+    UT_ASSERT_EQ_INT(rc, 2);
+    UT_ASSERT_EQ_U64(env.writes, 0);
+    UT_ASSERT_EQ_U64([[[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil] count], 0);
+    remove_dir(dir);
+}
+
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    test_lock_directory = make_temp_dir();
+    NSString *fixture = NSProcessInfo.processInfo.environment[@"G32X_TEST_LOCK_DIR"];
+    test_lock_directory = fixture ?: make_temp_dir();
     if (!test_lock_directory) return 1;
     int result;
     if (argc > 1 && strcmp(argv[1], "--cli") == 0) {
@@ -865,6 +927,6 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         result = utest_run(argc, argv);
     }
     free(env.flash);
-    remove_dir(test_lock_directory);
+    if (!fixture) remove_dir(test_lock_directory);
     return result;
 }}

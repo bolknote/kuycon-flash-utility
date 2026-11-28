@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "rtk_sfdp.h"
 
 /* All transport addresses are seven-bit. This library has no flash-write API. */
 #define RTK_ISP_ADDRESS 0x4a
@@ -45,6 +46,7 @@ void rtk_init(RtkSession *, RtkIO);
 int rtk_probe(RtkSession *, uint8_t *mode);
 int rtk_enter(RtkSession *);
 int rtk_identify(RtkSession *, RtkFlash *);
+int rtk_read_sfdp(RtkSession *, RtkSfdpInfo *);
 int rtk_read_region(RtkSession *, uint32_t offset, uint32_t length,
                     size_t chunk, RtkDataSink, void *);
 /* Cleanup ignores cancellation. It runs even after an uncertain entry write. */

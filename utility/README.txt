@@ -1,17 +1,21 @@
 g32x-dump 0.1 — Kuycon G32X flash backup for Apple Silicon Macs
 
-This command-line tool checks ISP access, identifies the SPI NOR flash and backs up its entire main address space. The tested G32X returned JEDEC ID C2 20 15, identifying the Macronix MX25L family and a capacity of 2,097,152 bytes. The ID alone does not identify the chip revision.
+This command-line tool checks ISP access, identifies the SPI NOR flash and backs up its entire main address space. The tested G32X returned JEDEC ID C2 20 15, identifying the Macronix MX25 family and a capacity of 2,097,152 bytes. The ID alone does not identify the chip revision.
 
 The tool uses the private macOS IOAVService API. The binary targets macOS 13 and later on Apple Silicon. Hardware verification used an M3 Max running macOS 27.2.1. The 7-bit ISP address was 0x4A.
 
 Using the release
 
-Open Terminal in the extracted package directory.
+Run the reader in the directory where you want to keep the backup.
 
+  ./g32x-dump
+
+It selects a single G32X and creates a new G32X-backup-*.bin file and a matching .bin.json report. To set the filename or run an individual diagnostic, use the existing subcommands.
+
+  ./g32x-dump dump --output G32X-backup.bin
   ./g32x-dump list
   ./g32x-dump probe --report probe.json
   ./g32x-dump id --report id.json
-  ./g32x-dump dump --output G32X-backup.bin
 
 list enumerates external IOAV displays and their EDIDs. probe reads register 6F three times to check that the answer is stable. It does not enter ISP. id and dump temporarily enter ISP. The picture or menus may disappear or stop updating until the controller restarts. On exit, the tool checks that the ISP bit cleared. If macOS recreates the connection during restart, the tool reopens it using the physical connection path and EDID.
 
@@ -28,7 +32,7 @@ dump reads the JEDEC ID three times. Recognized families are Winbond EF40xx, Mac
 The tool compares byte and block reads of the first 256 bytes, reads the full capacity twice, compares the second pass byte by byte with the first, and calculates both SHA-256 digests. It also checks for the Kuycon G32X and RTD2738 strings to detect consistently incorrect reads. These markers do not authenticate the firmware.
 
   G32X-backup.bin       Verified main flash address space, including settings and calibration
-  G32X-backup.bin.json  Chip ID, capacity, hashes, verification and ISP exit status
+  G32X-backup.bin.json  Chip ID, capacity, hashes, verification, SFDP tables when readable, and ISP exit status
 
 Output files use mode 0600. Existing files are never overwritten. Until verification succeeds, the backup uses the .partial suffix. On cancellation, failure or missing markers, the partial data remains available for inspection and the JSON report records the reason. The image excludes separate OTP areas and status registers.
 
@@ -75,6 +79,44 @@ Exit status
   130  Cancelled; ISP exit attempted
 
 A verified backup can exist with exit status 7. The JSON report records backup verification and display recovery separately. After reset, last_transport_error may retain a NACK or a disconnected old channel. reset_confirmed=true means a subsequent read on the reidentified display confirmed normal mode.
+
+Planning a firmware update
+
+Choose a compatible G32X firmware image. Preview the changes or run the update.
+
+  ./g32x-flash plan candidate.bin
+  ./g32x-flash candidate.bin
+
+The writer identifies the connected display and asks for confirmation in Terminal before entering ISP. For unattended use, supply --confirm-flash. The full verified backup and .bin.flash.json report get unique names in the current directory. The existing flash --image syntax, --backup, --report and --service are still available.
+
+Both live commands read the chip's JEDEC ID and SFDP. On the captured G32X, JEDEC C2 20 15, REMS C2 14, RES 14 and both SFDP 1.0 tables match the supported Macronix write protocol. The uniform erase command 20h covers 4096 bytes. The Macronix table reports a 2.3–3.6 V range and no software reset. The command set agrees with the documented MX25V1606F write operations. The report identifies the protocol and its source. When a different chip gives ambiguous evidence, the tool can still back up and plan. An update that requires erasing flash then needs an independently identified part supported by --chip-model. Conflicting live data stops the update.
+
+Plan from existing files without opening a display connection.
+
+  ./g32x-flash plan candidate.bin --from-dump backup.bin
+
+The planner checks the hash and capacity in the adjacent backup report, then decodes the saved SFDP. For an older backup, supply its monitor's status report with --status-report status.json. This input is available only for offline planning. The planner checks the EDID hash and JEDEC ID against the backup report when present. A bare dump with no geometry information still gets 4 KiB and 64 KiB estimates.
+
+The default plan preserves settings bank 1A. sectors_changed counts differing logical 4 KiB sectors after preservation. When the physical geometry is known, erase_offsets lists byte offsets, erase_unit_bytes gives the size of each unit and erase_bytes_planned is the total for the forward write. Use --overwrite-settings to include bank 1A.
+
+Before changing the array, the writer compares two full live reads, checks G32X firmware markers, reads back the published backup and reconfirms the chip profile. It updates whole changed erase units, verifies the full merged image and restores the saved protection settings.
+
+On cancellation or a write/verification error, the writer attempts one rollback of all potentially touched erase units from the verified backup and compares the entire chip with that backup. A controller restart requires a verified image and verified protection. If verification still fails, keep the device powered and retain the backup and JSON report for service recovery. Both tools consult shared per-connector and per-EDID pending-update files before a new session can reset the device. The report lists any retained recovery guards. Older utility releases do not honor these guards. Power loss, a host restart or an external updater can bypass host-side coordination.
+
+Chip geometry references
+
+Macronix MX25V1606F and MX25V16066 command sets, page programming and status register layout
+https://www.macronix.com/Lists/ApplicationNote/Attachments/2129/AN0834V2-The%20Comparison%20of%20Macronix%20MX25V16066_MX25L1606E_25V1635F%20and%20MX25V1606F.pdf
+https://www.macronix.com/Lists/Datasheet/Attachments/9028/MX25V1606F%2C%202.5V%2C%2016Mb%2C%20v1.1.pdf
+https://www.macronix.com/Lists/Datasheet/Attachments/9062/MX25V16066%2C%202.5V%2C%2016Mb%2C%20v1.5.pdf
+
+Macronix comparison of MX25L1605 and MX25L1605D
+https://www.macronix.com/Lists/TechDoc/Attachments/8881/PCN19_3V%201605D%20SPI.pdf
+
+Winbond W25Q16DV, W25Q16JV and GigaDevice GD25Q16C data sheets
+https://content.arduino.cc/assets/Winbond_w25q16dv.pdf
+https://robu-prod-media.s3.ap-south-1.amazonaws.com/uploads/2025/02/Winbond-W25Q16JVSSIQ-datasheet.pdf
+https://uploadcdn.oneyac.com/attachments/files/brand_pdf/gigadevice/DS-00086-GD25Q16C-Rev3.0.pdf
 
 Protocol and ABI references
 

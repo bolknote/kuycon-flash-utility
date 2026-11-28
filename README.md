@@ -1,6 +1,14 @@
 # Kuycon G32X
 
-An Apple Silicon macOS command-line utility for identifying the monitor’s SPI flash and making a verified backup. It reads the full chip twice and compares both passes. The [utility guide](utility/README.txt) covers device selection, backup and recovery.
+Back up a connected Kuycon G32X or update it with a compatible image from an Apple Silicon Mac.
+
+```sh
+./utility/build/g32x-dump
+./utility/build/g32x-flash plan candidate.bin
+./utility/build/g32x-flash candidate.bin
+```
+
+The reader saves a verified backup and its JSON report in the current directory. The writer asks once before entering ISP, identifies the write protocol from the connected chip, makes its own verified backup and preserves settings. Hardware testing covers flash reads and SFDP identification. Erase, programming and rollback have been exercised on simulated devices. [Utility guide](utility/README.txt)
 
 ## Build and test
 

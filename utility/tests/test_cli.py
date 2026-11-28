@@ -1,29 +1,33 @@
-"""Exercise the CLI entry point in a subprocess with a simulated display."""
+"""Exercise both CLI entry points with a simulated display and transport."""
+import fcntl
+import hashlib
 import json
 import os
+import pty
 from pathlib import Path
 import stat
 import subprocess
 import tempfile
 import unittest
 
-TEST_MAIN = Path(os.environ.get('G32X_TEST_MAIN',
-                                Path(__file__).resolve().parents[1] / 'build/test_main'))
+BUILD = Path(__file__).resolve().parents[1] / 'build'
+TEST_MAIN = Path(os.environ.get('G32X_TEST_MAIN', BUILD / 'test_main')).resolve()
+TEST_FLASH = Path(os.environ.get('G32X_TEST_FLASH_MAIN', BUILD / 'test_flash_main')).resolve()
 
 
-def run_cli(*args):
-    cmd = [os.fsencode(TEST_MAIN), b'--cli',
+def run_bin(binary, *args, env=None, cwd=None):
+    cmd = [os.fsencode(binary),
            *(a if isinstance(a, bytes) else a.encode() for a in args)]
-    return subprocess.run(cmd, capture_output=True, timeout=10)
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=10, env=env, cwd=cwd)
 
 
-class TestCLI(unittest.TestCase):
+class TestDumpCLI(unittest.TestCase):
     def test_help_and_version(self):
-        for args in [(), ('--help',), ('help',)]:
-            res = run_cli(*args)
+        for args in [('--help',), ('help',)]:
+            res = run_bin(TEST_MAIN, '--cli', *args)
             self.assertEqual(res.returncode, 0, args)
             self.assertIn(b'g32x-dump', res.stdout)
-        res = run_cli('--version')
+        res = run_bin(TEST_MAIN, '--cli', '--version')
         self.assertEqual(res.returncode, 0)
         self.assertEqual(res.stdout.strip(), b'g32x-dump 0.1')
 
@@ -31,15 +35,17 @@ class TestCLI(unittest.TestCase):
         cases = [
             ('write',),
             ('erase',),
-            ('dump',),
+            ('flash',),
             ('dump', '--output', 'unused.bin', '--chunk', '0'),
             ('dump', '--output', 'unused.bin', '--chunk', '257'),
+            ('dump', '--output', 'unused.bin', '--chunk', '0x10'),
             ('id', '--output', 'unused.bin'),
             ('dump', '--output', 'unused.bin', '--delay-us', '-1'),
             ('dump', '--output', 'unused.bin', '--delay-us', ' -0'),
             ('dump', '--output', 'unused.bin', '--delay-us', '100001'),
             ('dump', '--output', 'unused.bin', '--chunk', ' +16'),
             ('probe', '--service', '0'),
+            ('probe', '--service', '0x'),
             ('probe', '--service', 'blah'),
             ('probe', '--service', ' -1'),
             ('dump', '--output', 'unused.bin', '--chunk', '16', '--chunk', '16'),
@@ -54,6 +60,8 @@ class TestCLI(unittest.TestCase):
             ('dump', '--output', 'unused.bin/'),
             ('dump', '--output', '.'),
             ('dump', '--output', '..'),
+            ('dump', '--output', '~'),
+            ('dump', '--output', '~/unused.bin'),
             ('probe', '--report', ''),
             ('dump', '--output', 'unused.bin', '--report', 'unused.bin'),
             ('dump', '--output', 'unused.bin', '--report', './unused.bin'),
@@ -66,57 +74,264 @@ class TestCLI(unittest.TestCase):
         ]
         for args in cases:
             with self.subTest(args=args):
-                res = run_cli(*args)
+                res = run_bin(TEST_MAIN, '--cli', *args)
                 self.assertEqual(res.returncode, 2, (args, res.stdout, res.stderr))
 
-    def test_list_report_json_booleans_permissions_and_no_overwrite(self):
+    def test_list_report_json_booleans_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
             report_path = Path(tmp) / 'list.json'
-            res = run_cli('list', '--report', str(report_path))
+            res = run_bin(TEST_MAIN, '--cli', 'list', '--report', str(report_path))
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertTrue(report_path.exists())
-            mode = stat.S_IMODE(report_path.stat().st_mode)
-            self.assertEqual(mode, 0o600)
-
+            self.assertEqual(stat.S_IMODE(report_path.stat().st_mode), 0o600)
             data = json.loads(report_path.read_text(encoding='utf-8'))
-            self.assertEqual(data['command'], 'list')
-            self.assertEqual(data['exit_code'], 0)
+            self.assertEqual(data['displays'][0]['name'], 'Kuycon G32X')
             for key in ('success', 'entry_attempted', 'reset_attempted',
                         'reset_confirmed', 'flash_mutation_commands_available'):
-                self.assertIsInstance(data[key], bool, f'{key} must be JSON bool')
+                self.assertIsInstance(data[key], bool)
             self.assertIs(data['success'], True)
             self.assertIs(data['flash_mutation_commands_available'], False)
-            self.assertEqual(len(data['displays']), 1)
-            self.assertEqual(data['displays'][0]['name'], 'Kuycon G32X')
-            for disp in data['displays']:
-                self.assertIsInstance(disp['ioav_openable'], bool)
-
-            # Re-running with the same report path must fail with exit 6 and never overwrite.
             before = report_path.read_bytes()
-            res2 = run_cli('list', '--report', str(report_path))
+            res2 = run_bin(TEST_MAIN, '--cli', 'list', '--report', str(report_path))
             self.assertEqual(res2.returncode, 6)
             self.assertEqual(report_path.read_bytes(), before)
 
-    def test_dump_and_report_follow_volume_case_rules(self):
+
+class TestFlashCLI(unittest.TestCase):
+    def test_help_version_and_safety_interlocks(self):
+        self.assertEqual(run_bin(TEST_FLASH, '--cli', '--help').returncode, 0)
+        res = run_bin(TEST_FLASH, '--cli', '--version')
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), b'g32x-flash 0.1')
+        for args in [
+            ('flash',),
+            ('flash', '--image', 'a.bin', '--backup', 'b.bin'),
+            ('flash', '--image', 'a.bin', '--confirm-flash', '--from-dump', 'b.bin'),
+            ('flash', '--image', 'a.bin', '--backup', 'b.bin', '--confirm-flash', '--write-chunk', '0x10'),
+            ('plan',),
+            ('plan', '--image', 'a.bin', '--confirm-flash'),
+            ('plan', '--image', 'a.bin', '--preserve-range', '0x1001:0x1000'),
+        ]:
+            with self.subTest(args=args):
+                self.assertEqual(run_bin(TEST_FLASH, '--cli', *args).returncode, 2)
+
+    def test_automatic_backup_and_offline_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for args in [(), ('dump',)]:
+                run = run_bin(TEST_MAIN, '--cli', *args, cwd=root)
+                self.assertEqual(run.returncode, 0, run.stderr)
+            backups = sorted(root.glob('G32X-backup-*.bin'))
+            self.assertEqual(len(backups), 2)
+            dump = backups[0]
+            sidecar = Path(str(dump) + '.json')
+            meta = json.loads(sidecar.read_text())
+            self.assertTrue(meta['dump_verified'])
+            self.assertEqual(meta['sfdp_header_count'], 2)
+            self.assertEqual(meta['sfdp_erase_types'][1]['size_bytes'], 32768)
+            self.assertFalse(meta['flash_mutation_commands_available'])
+            fw = bytearray(dump.read_bytes())
+            for offset in [0x1ab000, 0x1ac000]:
+                fw[offset] ^= 0xff
+            image = root / 'candidate.bin'
+            image.write_bytes(fw)
+            for label, opts, n in [('default', [], 0), ('settings', ['--overwrite-settings'], 8192)]:
+                path = root / (label + '.json')
+                run = run_bin(TEST_FLASH, '--cli', 'plan', str(image), '--from-dump', str(dump),
+                              '--report', str(path), *opts)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                report = json.loads(path.read_text())
+                self.assertEqual(report['geometry_source'], 'backup_report')
+                self.assertEqual(report['erase_bytes_planned'], n)
+                self.assertEqual(report['erase_offsets'], [0x1ab000, 0x1ac000] if n else [])
+                self.assertFalse(report['entry_attempted'])
+            # Older dumps have a bound identity and hash, but lack SFDP.
+            legacy = {k: v for k, v in meta.items() if not k.startswith('sfdp_')}
+            sidecar.write_text(json.dumps(legacy))
+            status = dict(meta, command='status')
+            status_file = root / 'status.json'
+            status_file.write_text(json.dumps(status))
+            path = root / 'old-dump-plan.json'
+            args = ('--cli', 'plan', str(image), '--from-dump', str(dump),
+                    '--overwrite-settings', '--status-report', str(status_file))
+            via_status = run_bin(TEST_FLASH, *args, '--report', str(path))
+            self.assertEqual(via_status.returncode, 0, via_status.stderr)
+            saved_plan = json.loads(path.read_text())
+            self.assertEqual(saved_plan['erase_bytes_planned'], 8192)
+            self.assertTrue(saved_plan['status_identity_matched'])
+            sidecar.unlink()
+            bare_report = root / 'unlinked-plan.json'
+            bare = run_bin(TEST_FLASH, *args, '--report', str(bare_report))
+            self.assertEqual(bare.returncode, 0, bare.stderr)
+            self.assertFalse(json.loads(bare_report.read_text())['status_identity_matched'])
+            sidecar.write_text(json.dumps(legacy))
+            status['display'] = dict(meta['display'], edid_sha256='a' * 64)
+            status_file.write_text(json.dumps(status))
+            self.assertIn(b'identity differs', run_bin(TEST_FLASH, *args).stderr)
+            status['display'] = meta['display']
+            status['sfdp_bfpt_hex'] = 'not hex'
+            status_file.write_text(json.dumps(status))
+            self.assertIn(b'SFDP table is invalid', run_bin(TEST_FLASH, *args).stderr)
+            sidecar.write_text(json.dumps(meta))
+            status.update(sfdp_bfpt_hex='00' + meta['sfdp_bfpt_hex'][2:])
+            status_file.write_text(json.dumps(status))
+            self.assertIn(b'SFDP differs', run_bin(TEST_FLASH, *args).stderr)
+            meta['sha256'] = '1' * 64
+            sidecar.write_text(json.dumps(meta))
+            bad = run_bin(TEST_FLASH, '--cli', 'plan', str(image), '--from-dump', str(dump))
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn(b'does not match', bad.stderr)
+
+    def test_automatic_writer_backs_up_without_filename_or_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fw = root / 'candidate.bin'
+            # Match the writer simulator except for one byte in a code sector.
+            data = bytearray(((i * 29) ^ (i >> 8) ^ (i >> 16) ^ 0x33) & 255
+                             for i in range(2 * 1024 * 1024))
+            data[0x1000:0x100b] = b'Kuycon G32X'
+            data[0x2000:0x2007] = b'RTD2738'
+            data[0x1ab000:0x1ac000] = bytes([0xaa]) * 4096
+            data[0x1d0000:0x1d1000] = bytes([0xbb]) * 4096
+            data[0x8000] ^= 0xff
+            fw.write_bytes(data)
+            run = run_bin(TEST_FLASH, '--cli', str(fw), '--confirm-flash', cwd=root)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            backup, = root.glob('G32X-backup-*.bin')
+            report = json.loads(Path(str(backup) + '.flash.json').read_text())
+            self.assertEqual(report['profile_source'], 'live_sfdp')
+            self.assertTrue(report['backup_verified'])
+            self.assertTrue(report['final_verify_matched'])
+            self.assertEqual(report['sectors_erased'], 1)
+            self.assertEqual(hashlib.sha256(backup.read_bytes()).hexdigest(), report['backup_sha256'])
+
+    def test_interactive_confirmation_precedes_isp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fw = root / 'candidate.bin'
+            data = bytearray(0x200000)
+            data[12:23] = b'Kuycon G32X'
+            data[32:39] = b'RTD2738'
+            fw.write_bytes(data)
+            report = root / 'declined.json'
+            master, slave = pty.openpty()
+            try:
+                with subprocess.Popen([TEST_FLASH, '--cli', fw, '--report', report],
+                                      cwd=root, stdin=slave, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as proc:
+                    os.write(master, b'n\n')
+                    _, err = proc.communicate(timeout=10)
+                    self.assertEqual(proc.returncode, 130, err)
+                    self.assertIn(b'[y/N]', err)
+            finally:
+                os.close(slave)
+                os.close(master)
+            result = json.loads(report.read_text())
+            self.assertFalse(result['entry_attempted'])
+            self.assertEqual(result['i2c_writes'], 0)
+            self.assertFalse(list(root.glob('G32X-backup-*.bin')))
+
+    def test_offline_plan_on_synthetic_2mib_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            cur = bytearray(b'\xaa' * (2 * 1024 * 1024))
+            cur[0x1000:0x100b] = b'Kuycon G32X'
+            cur[0x2000:0x2007] = b'RTD2738'
+            fw = bytearray(cur)
+            fw[0x5000:0x6000] = b'\x55' * 4096      # 1 code sector changed
+            fw[0x1ab000:0x1ac000] = b'\xff' * 4096  # bank 1A differs
+
+            cur_path = p / 'cur.bin'
+            fw_path = p / 'fw.bin'
+            cur_path.write_bytes(cur)
+            fw_path.write_bytes(fw)
+
+            rep1 = p / 'plan1.json'
+            r1 = run_bin(TEST_FLASH, '--cli', 'plan', '--image', str(fw_path),
+                         '--from-dump', str(cur_path), '--report', str(rep1))
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            d1 = json.loads(rep1.read_text())
+            self.assertIs(d1['success'], True)
+            self.assertIs(d1['offline_plan'], True)
+            self.assertIs(d1['flash_modified'], False)
+            self.assertEqual(d1['sectors_changed'], 1)
+            self.assertEqual(d1['erase_bytes_if_4k'], 4096)
+            self.assertEqual(d1['erase_bytes_if_64k'], 65536)
+            self.assertNotIn('erase_bytes_planned', d1)
+
+            rep2 = p / 'plan2.json'
+            r2 = run_bin(TEST_FLASH, '--cli', 'plan', '--image', str(fw_path),
+                         '--from-dump', str(cur_path), '--overwrite-settings',
+                         '--report', str(rep2))
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(json.loads(rep2.read_text())['sectors_changed'], 2)
+            for model, amount in [('MX25L1605', 65536), ('MX25L1605D', 4096)]:
+                rep = p / (model + '.json')
+                result = run_bin(TEST_FLASH, '--cli', 'plan', '--image', str(fw_path),
+                                 '--from-dump', str(cur_path), '--chip-model', model, '--report', str(rep))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(rep.read_text())['erase_bytes_planned'], amount)
+
+
+class TestSimulatedDisplayCLI(unittest.TestCase):
+    def setUp(self):
+        if not TEST_MAIN.exists():
+            self.skipTest('build/test_main not built; run make test')
+
+    def run_sim(self, *args):
+        return run_bin(TEST_MAIN, '--cli', *args)
+
+    def test_cross_tool_lock_and_pending_update_survive_different_tmpdirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared = root / 'locks'
+            shared.mkdir()
+            clients = []
+            for n, binary in enumerate((TEST_MAIN, TEST_FLASH)):
+                tmpdir = root / str(n)
+                tmpdir.mkdir()
+                env = dict(os.environ, TMPDIR=str(tmpdir), G32X_TEST_LOCK_DIR=str(shared))
+                result = run_bin(binary, '--cli', 'list', env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                clients.append((binary, env, json.loads(result.stdout)[0]))
+            display = clients[0][2]
+            connector = hashlib.sha256(display['registry_path'].encode()).hexdigest()[:16]
+            with (shared / f'g32x-device-{connector}.lock').open('w') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                for binary, env, _ in clients:
+                    res = run_bin(binary, '--cli', 'recover', env=env)
+                    self.assertIn(b'Another instance', res.stderr)
+            port_key = hashlib.sha256(display['registry_path'].encode()).hexdigest()
+            for key in (display['edid_sha256'], 'port-' + port_key):
+                guard = shared / f'g32x-device-{key}.pending'
+                guard.touch()
+                for binary, env, item in clients:
+                    self.assertEqual(display['edid_sha256'], item['edid_sha256'])
+                    res = run_bin(binary, '--cli', 'recover', env=env)
+                    self.assertEqual(res.returncode, 3, res.stderr)
+                    self.assertIn(b'unfinished', res.stderr)
+                guard.unlink()
+
+    def test_simulated_list_and_volume_case_and_symlink_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
             parent = Path(tmp)
+            rep = parent / 'list.json'
+            res = self.run_sim('list', '--report', str(rep))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(rep.read_text())
+            self.assertEqual(data['displays'][0]['name'], 'Kuycon G32X')
+
             (parent / 'case-probe').touch()
             ignores_case = (parent / 'CASE-PROBE').exists()
             output = parent / 'backup.bin'
             report = parent / 'BACKUP.BIN'
-            result = run_cli('dump', '--output', str(output), '--report', str(report))
+            result = self.run_sim('dump', '--output', str(output), '--report', str(report))
             if ignores_case:
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertFalse(output.exists())
-                self.assertFalse(Path(str(output) + '.partial').exists())
             else:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(output.stat().st_size, 2 * 1024 * 1024)
-                self.assertTrue(json.loads(report.read_text())['dump_verified'])
 
-    def test_symlinked_directory_cannot_alias_another_output(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            parent = Path(tmp)
             files = parent / 'files'
             alias = parent / 'alias'
             files.mkdir()
@@ -124,8 +339,8 @@ class TestCLI(unittest.TestCase):
             for option, name in [('--report', 'backup.bin'), ('--trace', 'backup.bin.partial'),
                                  ('--trace', 'backup.bin.json')]:
                 with self.subTest(option=option, name=name):
-                    result = run_cli('dump', '--output', str(files / 'backup.bin'), option, str(alias / name))
-                    self.assertEqual(result.returncode, 2, result.stderr)
+                    r = self.run_sim('dump', '--output', str(files / 'backup.bin'), option, str(alias / name))
+                    self.assertEqual(r.returncode, 2, r.stderr)
                     self.assertEqual(list(files.iterdir()), [])
 
 

@@ -115,7 +115,7 @@ static inline double utest_now_ms(void) {
 #define UT_ASSERT_MEM_EQ(actual, expected, len)                                \
     do {                                                                       \
         ++utest_assertions;                                                    \
-        if (memcmp((actual), (expected), (len)) != 0)                          \
+        if ((len) > 0 && memcmp((actual), (expected), (len)) != 0)             \
             UT_FAIL("memory mismatch for %s (%zu bytes)", #actual,             \
                     (size_t)(len));                                            \
     } while (0)

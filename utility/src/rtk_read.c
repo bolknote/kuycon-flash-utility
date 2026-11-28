@@ -42,8 +42,8 @@ static int write_checked(RtkSession *s, uint8_t reg, uint8_t value) {
         allowed = true;
     if (s->entered && !s->cleaning_up) {
         switch (reg) {
-            case 0x60: allowed = value == 0x46 || value == 0x47; break;
-            case 0x61: allowed = value == 0x9f; break;
+            case 0x60: allowed = value == 0x46 || value == 0x47 || value == 0x5e || value == 0x5f; break;
+            case 0x61: allowed = value == 0x9f || value == 0x5a; break;
             case 0x64: case 0x65: case 0x66: allowed = true; break;
             case 0x6a: allowed = value == 0x03; break;
             case 0x6c: allowed = (value & 0xc0) == 0; break;
@@ -113,7 +113,7 @@ uint32_t rtk_capacity(const uint8_t id[3], const char **family) {
      * Sources: flashrom flashchips/{winbond,macronix,gigadevice}.c + flashchips.h.
      */
     if (id[0] == 0xef && id[1] == 0x40) f = "Winbond W25Q .V family";
-    if (id[0] == 0xc2 && id[1] == 0x20) f = "Macronix MX25L family";
+    if (id[0] == 0xc2 && id[1] == 0x20) f = "Macronix MX25 family";
     if (id[0] == 0xc8 && id[1] == 0x40) f = "GigaDevice GD25Q family";
     if (family) *family = f;
     if (!f || id[2] < 0x13 || id[2] > 0x18) return 0;
@@ -145,6 +145,24 @@ int rtk_identify(RtkSession *s, RtkFlash *flash) {
         return fail(s, "Invalid JEDEC ID: %02X %02X %02X.", id[0], id[1], id[2]);
     flash->capacity = rtk_capacity(id, &flash->family);
     return 0;
+}
+
+static int read_sfdp_pair(void *context, uint32_t address, uint8_t pair[2]) {
+    RtkSession *s = context;
+    if (write_checked(s, 0x60, 0x5e) || write_checked(s, 0x61, 0x5a) ||
+        write_checked(s, 0x64, (uint8_t)(address >> 16)) ||
+        write_checked(s, 0x65, (uint8_t)(address >> 8)) ||
+        write_checked(s, 0x66, (uint8_t)address) || write_checked(s, 0x60, 0x5f) ||
+        wait_bits(s, 0x60, 1, 0, 1500))
+        return -1;
+    uint8_t dummy;
+    return read_reg(s, 0x67, &dummy) || read_reg(s, 0x68, &pair[0]) ||
+           read_reg(s, 0x69, &pair[1]) ? -1 : 0;
+}
+
+int rtk_read_sfdp(RtkSession *s, RtkSfdpInfo *out) {
+    if (!s->entered) return fail(s, "ISP entry has not been confirmed.");
+    return rtk_sfdp_read(read_sfdp_pair, s, out);
 }
 
 int rtk_read_region(RtkSession *s, uint32_t offset, uint32_t length,
@@ -218,7 +236,7 @@ static int reset_and_check(RtkSession *s) {
                 continue;
             }
             stable = 0;
-            if (retry_reset_needed) {
+            if (retry_reset_needed && s->io.now_ms(s->io.context) - start >= 1000) {
                 /* Initial reset write failed (e.g. stale handle before reconnect),
                  * yet the device is still alive in ISP. Retry reset once. */
                 retry_reset_needed = false;
@@ -226,8 +244,8 @@ static int reset_and_check(RtkSession *s) {
                 if (s->io.read(s->io.context, 0xee, &retry_ee, 1) || retry_ee == 0xff)
                     retry_ee = 0;
                 write_result = write_checked(s, 0xee, retry_ee | 2);
-                if (s->io.now_ms(s->io.context) - start >= 10000) break;
                 s->io.sleep_ms(s->io.context, 500);
+                start = s->io.now_ms(s->io.context);
                 continue;
             }
         } else {
@@ -253,6 +271,8 @@ int rtk_finish(RtkSession *s) {
 }
 
 int rtk_recover(RtkSession *s) {
+    if (s->entered || s->entry_attempted || s->recover_attempted)
+        return fail(s, "Session already used.");
     uint8_t mode;
     if (rtk_probe(s, &mode)) return -1;
     if (!(mode & 0x80)) return fail(s, "Display is not in ISP; no reset was sent.");
