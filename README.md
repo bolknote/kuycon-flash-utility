@@ -9,7 +9,8 @@ Install the Xcode Command Line Tools, then run:
 ```sh
 make -C utility
 make -C utility test
-python3 utility/tests/test_cli.py
 ```
 
-The protocol and command-line tests run offline. See the [hardware verification report](docs/g32x-hardware-results.txt) for the tested configuration and backup results, and the [DDC/CI observations](docs/ddc-ci.md) for brightness and input selection.
+The test suite uses a simulated display, including for command-line subprocesses. The hardware verification report records the tested configuration and backup results. The DDC/CI observations cover brightness and input selection. [Hardware verification](docs/g32x-hardware-results.txt) · [DDC/CI observations](docs/ddc-ci.md)
+
+The optional `local/` directory holds firmware images, raw measurements, vendor materials, release archives and exploratory work. Paths in the archived research are relative to that directory.

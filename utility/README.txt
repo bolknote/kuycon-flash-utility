@@ -32,6 +32,8 @@ The tool compares byte and block reads of the first 256 bytes, reads the full ca
 
 Output files use mode 0600. Existing files are never overwritten. Until verification succeeds, the backup uses the .partial suffix. On cancellation, failure or missing markers, the partial data remains available for inspection and the JSON report records the reason. The image excludes separate OTP areas and status registers.
 
+Choose distinct names for the dump, partial file, report and trace. Publication requires an exclusive rename or a hard link on the destination volume. When neither operation is supported, the verified data stays in the .partial file and the tool exits with status 6.
+
 Options
 
   --chunk 128          Block size in bytes, 1–256 (default 128)
@@ -43,7 +45,7 @@ Two passes over 2 MiB take several minutes. A FIFO failure stops the read becaus
 
 Cancellation and recovery
 
-Ctrl+C, SIGTERM and SIGHUP stop the read and initiate ISP exit. SIGKILL, power loss and a process crash bypass that cleanup. For a monitor confirmed to be in ISP, run:
+Ctrl+C, SIGTERM and SIGHUP stop an active read. If the session entered ISP, the tool attempts to leave it. A signal first received during cleanup is recorded as interrupted_during_cleanup and preserves the operation's result. An unconfirmed ISP exit takes precedence with status 7. SIGKILL, power loss and a process crash bypass that cleanup. For a monitor confirmed to be in ISP, run:
 
   ./g32x-dump recover
 
@@ -58,9 +60,8 @@ Install Xcode Command Line Tools, then run from the utility source directory:
   make
   ./build/g32x-dump --help
   make test
-  python3 tests/test_cli.py
 
-The binary runs without Python. The protocol tests use a simulated transport under ASan and UBSan. They cover address boundaries, FIFO offsets, two full 2 MiB passes, permitted operations, errors, timeouts, cancellation and reset. CLI tests reject invalid commands and options before opening the hardware interface.
+The binary runs without Python. The test suite uses Python 3 and a simulated monitor. It covers address boundaries, FIFO offsets, two full 2 MiB passes, file publication, locking, timeouts, cancellation and reset. The CLI tests exercise the same command entry point in a subprocess using the simulated inventory and transport.
 
 Exit status
 

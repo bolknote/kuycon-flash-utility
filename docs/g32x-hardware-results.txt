@@ -8,15 +8,15 @@ FIFO reads from port 70 using address A-1 and discarding the first byte succeede
 
 After controller reset, macOS recreated DCPAVServiceProxy. The utility reopened the same physical path with the same EDID and confirmed 6F=00. The final separate passive probe also returned 6F=00.
 
-Verified image: G32X-full-dump-2026-11-26.bin
+Verified image: local/firmware/dumps/G32X-full-dump-2026-11-26.bin
 Size: 2097152 bytes
 SHA-256: 37041d27199824268ed211db6d9faa9bb9e0f4034c34843024fddd7012623859
-Utility report: G32X-full-dump-2026-11-26.bin.json
+Utility report: local/firmware/dumps/G32X-full-dump-2026-11-26.bin.json
 
-Comparison against G32X_20250818_0x4D6E.bin found 5,378 differing bytes, all in settings bank 1A (1A0000–1AFFFF inclusive). Main and secondary code and all other banks match byte for byte.
+Comparison against local/firmware/vendor/G32X_20250818_0x4D6E.bin found 5,378 differing bytes, all in settings bank 1A (1A0000–1AFFFF inclusive). Main and secondary code and all other banks match byte for byte.
 
 The trace recorded writes to controller registers 60, 61, 64, 65, 66, 6A, 6C, 6F and EE. The only opcode sent through 61 was 9F, three times. FIFO reads used opcode 03 through 6A. No writes went to FIFO 70 or registers 62, 63 and 6D. The session made no flash program, erase, unprotect or status-register changes.
 
-The dump contains the main address space including user settings. Separate OTP and service areas were outside its scope. The release archive g32x-dump-macos-arm64.zip includes the executable, sources, user guide and ASan/UBSan model test results.
+The dump contains the main address space including user settings. Separate OTP and service areas were outside its scope. The release archive local/releases/g32x-dump-macos-arm64.zip includes the executable, sources, user guide and ASan/UBSan model test results.
 
-The recorded device session confirms ISP entry and reading. The write and erase operations discussed in g32x-isp-protocol.txt were reconstructed separately and were not tested on hardware.
+The recorded device session confirms ISP entry and reading. The write and erase operations discussed in local/docs/g32x-isp-protocol.txt were reconstructed separately and were not tested on hardware.

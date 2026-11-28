@@ -23,7 +23,7 @@ static int read_bytes(RtkSession *s, uint8_t reg, uint8_t *p, size_t n) {
         return fail(s, "Invalid read length.");
     if (s->io.read(s->io.context, reg, p, n))
         return fail(s, "I2C read failed at register %02X, length %zu.", reg, n);
-    return 0;
+    return check_cancel(s);
 }
 
 static int read_reg(RtkSession *s, uint8_t reg, uint8_t *value) {
@@ -38,7 +38,7 @@ static int write_checked(RtkSession *s, uint8_t reg, uint8_t value) {
     bool allowed = false;
     if (reg == 0x6f && value == 0x81 && s->entry_attempted && !s->entered)
         allowed = true;
-    if (s->cleaning_up && s->entry_attempted && reg == 0xee && (value & 2))
+    if (s->cleaning_up && (s->entry_attempted || s->recover_attempted) && reg == 0xee && (value & 2))
         allowed = true;
     if (s->entered && !s->cleaning_up) {
         switch (reg) {
@@ -91,7 +91,8 @@ int rtk_probe(RtkSession *s, uint8_t *mode) {
 }
 
 int rtk_enter(RtkSession *s) {
-    if (s->entered || s->entry_attempted) return fail(s, "Session already used.");
+    if (s->entered || s->entry_attempted || s->recover_attempted)
+        return fail(s, "Session already used.");
     if (rtk_probe(s, &s->initial_mode)) return -1;
     if (s->initial_mode & 0x80)
         return fail(s, "Display is already in ISP. Use the explicit recover command first.");
@@ -154,6 +155,8 @@ int rtk_read_region(RtkSession *s, uint32_t offset, uint32_t length,
         return fail(s, "Invalid flash read range or chunk size.");
     uint8_t control;
     if (read_reg(s, 0x6c, &control)) return -1;
+    if (control == 0xff)
+        return fail(s, "Control register 6C returned FF; refusing to modify.");
     uint8_t data[RTK_MAX_CHUNK];
     for (uint32_t done = 0; done < length;) {
         /* Restart each 4 KiB range, including the documented one-byte pipeline
@@ -190,15 +193,45 @@ static int reset_and_check(RtkSession *s) {
     if (s->io.read(s->io.context, 0xee, &ee, 1) || ee == 0xff) ee = 0;
     s->reset_attempted = true;
     int write_result = write_checked(s, 0xee, ee | 2);
+    bool retry_reset_needed = (write_result != 0);
     s->io.sleep_ms(s->io.context, 500);
     uint64_t start = s->io.now_ms(s->io.context);
+    unsigned stable = 0;
+    uint8_t last_mode = 0xff;
     for (;;) {
         uint8_t mode = 0xff;
-        if (s->io.read(s->io.context, 0x6f, &mode, 1) == 0 &&
-            mode != 0xff && !(mode & 0x80)) {
-            s->reset_confirmed = true;
-            s->entered = false;
-            return 0;
+        if (s->io.read(s->io.context, 0x6f, &mode, 1) == 0 && mode != 0xff) {
+            if (!(mode & 0x80)) {
+                if (stable == 0 || mode == last_mode) {
+                    last_mode = mode;
+                    if (++stable >= 3) {
+                        s->reset_confirmed = true;
+                        s->entered = false;
+                        return 0;
+                    }
+                } else {
+                    last_mode = mode;
+                    stable = 1;
+                }
+                if (s->io.now_ms(s->io.context) - start >= 10000) break;
+                s->io.sleep_ms(s->io.context, 5);
+                continue;
+            }
+            stable = 0;
+            if (retry_reset_needed) {
+                /* Initial reset write failed (e.g. stale handle before reconnect),
+                 * yet the device is still alive in ISP. Retry reset once. */
+                retry_reset_needed = false;
+                uint8_t retry_ee = 0;
+                if (s->io.read(s->io.context, 0xee, &retry_ee, 1) || retry_ee == 0xff)
+                    retry_ee = 0;
+                write_result = write_checked(s, 0xee, retry_ee | 2);
+                if (s->io.now_ms(s->io.context) - start >= 10000) break;
+                s->io.sleep_ms(s->io.context, 500);
+                continue;
+            }
+        } else {
+            stable = 0;
         }
         if (s->io.now_ms(s->io.context) - start >= 10000) break;
         s->io.sleep_ms(s->io.context, 100);
@@ -224,7 +257,7 @@ int rtk_recover(RtkSession *s) {
     if (rtk_probe(s, &mode)) return -1;
     if (!(mode & 0x80)) return fail(s, "Display is not in ISP; no reset was sent.");
     s->initial_mode = mode;
-    s->entry_attempted = true;
+    s->recover_attempted = true;
     s->cleaning_up = true;
     int result = reset_and_check(s);
     s->cleaning_up = false;

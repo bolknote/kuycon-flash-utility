@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
     RtkIO io;
     bool entry_attempted;
+    bool recover_attempted;
     bool entered;
     bool reset_attempted;
     bool reset_confirmed;
@@ -48,7 +49,7 @@ int rtk_read_region(RtkSession *, uint32_t offset, uint32_t length,
                     size_t chunk, RtkDataSink, void *);
 /* Cleanup ignores cancellation. It runs even after an uncertain entry write. */
 int rtk_finish(RtkSession *);
-/* Explicit recovery for an ISP session left behind by an interrupted process. */
+/* After an explicit reset attempt, initialize a fresh session before entering ISP. */
 int rtk_recover(RtkSession *);
 uint32_t rtk_capacity(const uint8_t jedec[3], const char **family);
 
