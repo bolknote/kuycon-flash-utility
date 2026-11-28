@@ -1,24 +1,68 @@
-# Kuycon G32X
+# Kuycon G32X firmware tools
 
-Back up a connected Kuycon G32X or update it with a compatible image from an Apple Silicon Mac.
+Two independent command-line tools for Apple Silicon Macs. `g32x-dump` backs up the monitor’s main flash. `g32x-flash` can preview a firmware update or write it to a connected G32X.
 
-```sh
-./utility/build/g32x-dump
-./utility/build/g32x-flash plan candidate.bin
-./utility/build/g32x-flash candidate.bin
-```
+## What has been tested
 
-The reader saves a verified backup and its JSON report in the current directory. The writer asks once before entering ISP, identifies the write protocol from the connected chip, makes its own verified backup and preserves settings. Hardware testing covers flash reads and SFDP identification. Erase, programming and rollback have been exercised on simulated devices. [Utility guide](utility/README.txt)
+Hardware tests used one Kuycon G32X with a Realtek RTD2738 controller, connected over USB-C to an M3 Max Mac running macOS 27.2.1.
+
+| Operation | Physical G32X | Software model |
+| --- | --- | --- |
+| Identify the flash | Read JEDEC ID `C2 20 15`. The chip’s SFDP table reported 2 MiB of storage and a 4 KiB erase unit. | Checked profile selection and rejection of conflicting chip data. |
+| Back up the main flash | Read all 2 MiB twice. Both reads matched byte for byte and produced the same SHA-256. The monitor returned to normal mode. | Checked verification, cancellation and partial files. |
+| Write a firmware update | **Untested** | Erased and programmed changed units, preserved the settings bank, verified the full image and restored write protection. |
+| Roll back a failed write | **Untested** | Restored the original image after simulated errors and blocked a restart when verification failed. |
+
+Recovery after a power cut, other G32X hardware revisions and other macOS versions remain unverified. The hardware record includes the backup hash and the flash parameters reported by the tested unit. [Hardware test record](docs/g32x-hardware-results.txt)
+
+Separate DDC/CI tests changed brightness and read the current USB-C input. Switching between two live sources remains untested. [DDC/CI observations](docs/ddc-ci.md)
 
 ## Build and test
 
-Install the Xcode Command Line Tools, then run:
+The tools target macOS 13 or later and use Apple’s private `IOAVService` interface. Install the Xcode Command Line Tools, then build from the repository root.
 
 ```sh
 make -C utility
+```
+
+The test suite uses Python 3 and a simulated monitor. It runs without a connected display.
+
+```sh
 make -C utility test
 ```
 
-The test suite uses a simulated display, including for command-line subprocesses. The hardware verification report records the tested configuration and backup results. The DDC/CI observations cover brightness and input selection. [Hardware verification](docs/g32x-hardware-results.txt) · [DDC/CI observations](docs/ddc-ci.md)
+## Back up a monitor
 
-The optional `local/` directory holds firmware images, raw measurements, vendor materials, release archives and exploratory work. Paths in the archived research are relative to that directory.
+Connect one G32X and choose a new output filename. The screen may briefly go blank when the controller enters in-system programming (ISP) mode. Keep the monitor powered and connected until the command finishes.
+
+```sh
+./utility/build/g32x-dump dump --output backup.bin
+```
+
+Keep `backup.bin.json` alongside `backup.bin`. The report records the backup hash, verification result and whether the monitor returned to normal mode. Running `g32x-dump` without arguments picks a unique filename automatically.
+
+## Preview an update offline
+
+Obtain a firmware image for your exact G32X hardware revision from your supplier. Replace `candidate.bin` with its path. This command compares the image with the saved backup without connecting to the monitor.
+
+```sh
+./utility/build/g32x-flash plan candidate.bin --from-dump backup.bin --report plan.json
+```
+
+When the erase geometry is known, `plan.json` lists the offsets and total bytes that the update would erase. The plan preserves settings bank `0x1A` by default.
+
+## Write an update (experimental)
+
+A wrong image or an interrupted write can leave the monitor unusable. The following command asks for confirmation in Terminal and saves a fresh, verified backup before erasing flash.
+
+```sh
+./utility/build/g32x-flash candidate.bin
+```
+
+If the writer reports that it cannot verify the image or restore protection, keep the monitor powered and retain the backup and JSON report. [Command and recovery guide](utility/README.txt)
+
+## License and liability
+
+Copyright (c) 2026 Evgeny Stepanischev. The project is distributed under the [MIT License](LICENSE).
+
+Use these tools at your own risk. The software is provided as is, without warranty. To the extent permitted by law, the authors and copyright holders accept no liability for hardware damage, loss of data or other losses arising from its use.
