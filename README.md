@@ -1,6 +1,6 @@
 # Kuycon G32X firmware tools
 
-Two independent command-line tools for Apple Silicon Macs. `g32x-dump` backs up the monitor’s main flash. `g32x-flash` can preview a firmware update or write it to a connected G32X.
+Two independent command-line tools for macOS. `g32x-dump` backs up the monitor’s main flash. `g32x-flash` can preview a firmware update or write it to a connected G32X.
 
 ## What has been tested
 
@@ -18,6 +18,8 @@ Recovery after a power cut, other G32X hardware revisions and other macOS versio
 Separate DDC/CI tests changed brightness and read the current USB-C input. Switching between two live sources remains untested. [DDC/CI observations](docs/ddc-ci.md)
 
 ## Build and test
+
+Download the universal Intel and Apple Silicon binaries from the artifacts of a successful [GitHub Actions build](https://github.com/bolknote/kuycon-flash-utility/actions/workflows/macos.yml). Extract the ZIP, then unpack the enclosed tar.gz. Monitor access on Intel Macs is untested.
 
 The tools target macOS 13 or later and use Apple’s private `IOAVService` interface. Install the Xcode Command Line Tools, then build from the repository root.
 

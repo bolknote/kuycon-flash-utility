@@ -1,0 +1,33 @@
+name: Universal macOS build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run model tests
+        run: make -C utility -j4 test
+      - name: Build and verify universal tools
+        run: |
+          make -C utility BUILD=build/universal CC="xcrun clang -arch arm64 -arch x86_64"
+          cd utility/build/universal
+          for tool in g32x-dump g32x-flash; do
+            archs=$(lipo -archs "$tool")
+            for arch in arm64 x86_64; do
+              [[ " $archs " == *" $arch "* ]] || exit 1
+            done
+          done
+          tar -czf kuycon-macos-universal.tar.gz g32x-dump g32x-flash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kuycon-macos-universal
+          path: utility/build/universal/kuycon-macos-universal.tar.gz
+          if-no-files-found: error

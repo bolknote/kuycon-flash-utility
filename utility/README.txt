@@ -1,8 +1,8 @@
-g32x-dump 0.1 — Kuycon G32X flash backup for Apple Silicon Macs
+g32x-dump 0.1 — Kuycon G32X flash backup for macOS
 
 This command-line tool checks ISP access, identifies the SPI NOR flash and backs up its entire main address space. The tested G32X returned JEDEC ID C2 20 15, identifying the Macronix MX25 family and a capacity of 2,097,152 bytes. The ID alone does not identify the chip revision.
 
-The tool uses the private macOS IOAVService API. The binary targets macOS 13 and later on Apple Silicon. Hardware verification used an M3 Max running macOS 27.2.1. The 7-bit ISP address was 0x4A.
+The tool uses the private macOS IOAVService API. The binary targets macOS 13 and later on Intel and Apple Silicon. Monitor access on Intel is untested. Hardware verification used an M3 Max running macOS 27.2.1. The 7-bit ISP address was 0x4A.
 
 Using the release
 
