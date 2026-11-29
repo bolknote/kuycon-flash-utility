@@ -171,7 +171,7 @@ static int write_fifo_checked(RtkFlashSession *s, const uint8_t *data, size_t le
 }
 
 static int wait_bits_ex(RtkFlashSession *s, uint8_t reg, uint8_t mask,
-                        uint8_t wanted, unsigned timeout, bool ignore_cancel) {
+                        uint8_t wanted, unsigned timeout, bool ignore_cancel, uint8_t *matched) {
     uint64_t start = s->io.now_ms(s->io.context);
     for (;;) {
         uint8_t v;
@@ -180,7 +180,7 @@ static int wait_bits_ex(RtkFlashSession *s, uint8_t reg, uint8_t mask,
         if (v == 0xff)
             return fail(s, "Register %02X returned FF; not a valid completion.", reg);
         if ((v & mask) == wanted) {
-            if (reg == 0x6f && mask == 0x80 && wanted == 0x80) s->entered_mode = v;
+            if (matched) *matched = v;
             return 0;
         }
         if (s->io.now_ms(s->io.context) - start >= timeout)
@@ -192,7 +192,7 @@ static int wait_bits_ex(RtkFlashSession *s, uint8_t reg, uint8_t mask,
 
 static int wait_bits(RtkFlashSession *s, uint8_t reg, uint8_t mask,
                      uint8_t wanted, unsigned timeout) {
-    return wait_bits_ex(s, reg, mask, wanted, timeout, s->cleaning_up);
+    return wait_bits_ex(s, reg, mask, wanted, timeout, s->cleaning_up, NULL);
 }
 
 /* Logical register 0x223B controls the G32X status-write / WP gate.
@@ -279,7 +279,8 @@ int rtk_flash_enter(RtkFlashSession *s) {
         return fail(s, "Display is already in ISP. Use recover first.");
     if (check_cancel(s)) return -1;
     s->entry_attempted = true;
-    if (write_checked(s, 0x6f, 0x81) || wait_bits(s, 0x6f, 0x80, 0x80, 1500))
+    if (write_checked(s, 0x6f, 0x81) ||
+        wait_bits_ex(s, 0x6f, 0x80, 0x80, 1500, false, &s->entered_mode))
         return -1;
     s->entered = true;
     return 0;
@@ -707,7 +708,7 @@ int rtk_flash_erase_sector(RtkFlashSession *s, uint32_t addr) {
     if (!rc) {
         mark_array_write(s, addr);
         if (write_checked(s, 0x60, 0xb9) ||
-            wait_bits_ex(s, 0x60, 0x01, 0x00, 10000, true) ||
+            wait_bits_ex(s, 0x60, 0x01, 0x00, 10000, true, NULL) ||
             write_checked(s, 0x61, 0xff))
             rc = -1;
     }
@@ -747,28 +748,27 @@ int rtk_flash_program_page(RtkFlashSession *s, uint32_t addr,
             continue;
         }
 
-        /* WinIspPlugIn.dll page program sequence:
-         * WAIT(6F, 10, 10) -> W[71 N-1] -> W[70 data...] -> WAIT(6F, 20, 00) ->
-         * W[64..66 addr] -> W[6F (R[6F] | 20)] -> WAIT(6F, 20, 00). */
-        if (wait_bits_ex(s, 0x6f, 0x10, 0x10, 5000, true) ||
+        /* RCDTool's direct ISP path stages the length and address before the
+         * FIFO transfer. Finish the previous program before changing either. */
+        uint8_t mode;
+        if (wait_bits_ex(s, 0x6f, 0x20, 0x00, 5000, true, NULL) ||
             write_checked(s, 0x71, (uint8_t)(n - 1u)) ||
-            write_fifo_checked(s, data + done, n) ||
-            wait_bits_ex(s, 0x6f, 0x20, 0x00, 5000, true) ||
             write_checked(s, 0x64, (uint8_t)(cur >> 16)) ||
             write_checked(s, 0x65, (uint8_t)(cur >> 8)) ||
-            write_checked(s, 0x66, (uint8_t)cur)) {
+            write_checked(s, 0x66, (uint8_t)cur) ||
+            wait_bits_ex(s, 0x6f, 0x10, 0x10, 5000, true, NULL) ||
+            write_fifo_checked(s, data + done, n) ||
+            wait_bits_ex(s, 0x6f, 0x20, 0x00, 5000, true, &mode)) {
             rc = -1;
             break;
         }
-        uint8_t mode = 0;
-        if (read_reg_nocancel(s, 0x6f, &mode)) { rc = -1; break; }
-        if (mode == 0xff || !(mode & 0x80)) {
+        if (!(mode & 0x80)) {
             rc = fail(s, "ISP mode lost during page program (6F=%02X).", mode);
             break;
         }
         mark_array_write(s, cur);
         if (write_checked(s, 0x6f, (uint8_t)(mode | 0x20)) ||
-            wait_bits_ex(s, 0x6f, 0x20, 0x00, 5000, true)) {
+            wait_bits_ex(s, 0x6f, 0x20, 0x00, 5000, true, NULL)) {
             rc = -1;
             break;
         }

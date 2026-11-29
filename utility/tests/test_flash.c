@@ -30,6 +30,8 @@ typedef struct {
     unsigned sr3_reads, sector_unlocks, sector_locks;
     unsigned status_write_ms, erase_ms_after_lost_ack;
     uint64_t flash_busy_until;
+    unsigned erase_ms, program_ms;
+    uint64_t erase_busy_until, program_busy_until, fifo_ready_at;
     bool cancel_while_flash_busy;
     uint8_t fifo[RTK_FLASH_PAGE_SIZE];
     size_t fifo_len;
@@ -84,6 +86,10 @@ static bool nor_sector_is_protected(const NorMock *m, uint32_t addr) {
     return (m->sr1 & 0x7c) != 0 || (m->sr2 & 0x40) != 0;
 }
 
+static uint32_t nor_address(const NorMock *m) {
+    return ((uint32_t)m->regs[0x64] << 16) | ((uint32_t)m->regs[0x65] << 8) | m->regs[0x66];
+}
+
 static int nor_read(void *ctx, uint8_t reg, uint8_t *out, size_t len) {
     NorMock *m = ctx;
     ++m->reads; ++m->time;
@@ -91,7 +97,18 @@ static int nor_read(void *ctx, uint8_t reg, uint8_t *out, size_t len) {
     if (m->fail_next_unlocked_status && reg == 0x67 && m->regs[0x61] == 0x05 && m->sr1 == 0) {
         m->fail_next_unlocked_status = false; return -1;
     }
+    if (reg == 0x60 && m->time < m->erase_busy_until) {
+        out[0] = m->regs[reg] | 0x01u;
+        return 0;
+    }
+    if (reg == 0x6f) {
+        out[0] = m->regs[reg];
+        if (m->time < m->fifo_ready_at) out[0] &= (uint8_t)~0x10u;
+        if (m->time < m->program_busy_until) out[0] |= 0x20u;
+        return 0;
+    }
     if (reg == 0x70) {
+        if (m->time < m->erase_busy_until || m->time < m->program_busy_until) return -1;
         for (size_t i = 0; i < len; ++i) {
             if (m->dummy) { out[i] = 0xee; m->dummy = false; }
             else {
@@ -132,9 +149,9 @@ static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
             }
             if ((val & 0xa0) == 0xa0) {
                 /* Execute Page Program from FIFO! */
-                uint32_t addr = ((uint32_t)m->regs[0x64] << 16) |
-                                ((uint32_t)m->regs[0x65] << 8) | m->regs[0x66];
+                uint32_t addr = nor_address(m);
                 size_t n = (size_t)m->regs[0x71] + 1u;
+                if (m->time < m->erase_busy_until || m->time < m->program_busy_until) return -1;
                 if (n != m->fifo_len || m->regs[0x6d] != 0x02) return -1;
                 if (!nor_sector_is_protected(m, addr & ~(RTK_FLASH_SECTOR_SIZE - 1u))) {
                     uint32_t page_base = addr & ~0xffu;
@@ -145,6 +162,8 @@ static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
                     }
                 }
                 ++m->programs;
+                m->program_busy_until = m->time + m->program_ms;
+                m->fifo_len = 0;
                 m->regs[0x6f] = (uint8_t)((val & ~0x20u) | 0x10u);
                 return 0;
             }
@@ -202,6 +221,7 @@ static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
                         uint8_t mode = (uint8_t)(val & 0xfe);
                         bool use_ewsr = (mode == 0x88 || mode == 0x90);
                         bool two_byte = (mode == 0x70 || mode == 0x90);
+                        if (m->id[0] == 0xc2 && mode != 0x68) return -1; /* modeled one-SR Macronix parts */
                         if (!use_ewsr && mode != 0x68 && mode != 0x70) return -1;
                         uint8_t enable = use_ewsr ? m->regs[0x63] : m->regs[0x62];
                         if (enable != 0x06 && (enable != 0x50 || m->id[0] == 0xc2))
@@ -234,14 +254,15 @@ static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
                         else { ++m->sector_locks; if (!m->ignore_relock) *locked = true; }
                     }
                 } else if (op == 0x20) {
-                    uint32_t a = ((uint32_t)m->regs[0x64] << 16) |
-                                 ((uint32_t)m->regs[0x65] << 8) | m->regs[0x66];
+                    if (val != 0xb9 || m->time < m->erase_busy_until || m->time < m->program_busy_until) return -1;
+                    uint32_t a = nor_address(m);
                     a &= ~(m->erase_size - 1u);
                     if (!nor_sector_is_protected(m, a)) {
                         memset(m->mem + a, 0xff, m->erase_size);
                         if (a == m->stuck_erase_address) m->mem[a] = 0;
                     }
                     ++m->erases;
+                    m->erase_busy_until = m->time + m->erase_ms;
                     if (m->lose_erase_ack) {
                         m->lose_erase_ack = false;
                         m->flash_busy_until = m->time + m->erase_ms_after_lost_ack;
@@ -274,7 +295,8 @@ static int nor_write_bytes(void *ctx, uint8_t reg, const uint8_t *data, size_t l
     NorMock *m = ctx;
     ++m->writes; ++m->time;
     if (m->disconnected) return -1;
-    if (reg != 0x70 || len == 0 || len > RTK_FLASH_PAGE_SIZE) return -1;
+    if (reg != 0x70 || len == 0 || len > RTK_FLASH_PAGE_SIZE ||
+        m->time < m->fifo_ready_at || len != (size_t)m->regs[0x71] + 1u) return -1;
     memcpy(m->fifo, data, len);
     m->fifo_len = len;
     return 0;
@@ -293,6 +315,124 @@ static RtkFlashIO nor_io(NorMock *m) {
 }
 
 /* --- Tests --- */
+
+static int open_reference_macronix(NorMock *m, RtkFlashSession *s) {
+    const uint8_t id[] = {0xc2, 0x20, 0x15};
+    nor_init(m, 0x200000, id, 0x90, 0x5a, 0);
+    m->has_sfdp = true;
+    load_g32x_sfdp(m->sfdp);
+    m->status_write_ms = 40;
+    rtk_flash_init(s, nor_io(m));
+    RtkFlashProbeInfo probe;
+    if (rtk_flash_enter(s) || rtk_flash_identify(s, NULL) || rtk_flash_read_probe_info(s, &probe) ||
+        rtk_flash_resolve_profile(s, &probe, NULL)) return -1;
+    rtk_flash_allow_writes(s, true);
+    return rtk_flash_unprotect(s);
+}
+
+/* Check what is on the bus when the FIFO is loaded, independently of when the
+ * simulated NOR consumes the address. The middle erased page has no transfer. */
+static int check_reference_page_transfer(void *ctx, uint8_t reg, const uint8_t *data, size_t len) {
+    static const struct { uint32_t address; size_t length; } transfers[] = {
+        {0x0120f0, 16}, {0x012100, 256}, {0x012300, 17}
+    };
+    NorMock *m = ctx;
+    unsigned i = m->programs;
+    if (i >= sizeof(transfers) / sizeof(transfers[0]) || nor_address(m) != transfers[i].address ||
+        len != transfers[i].length || m->regs[0x71] != len - 1u) return -1;
+    /* FIFO ready and program idle are independent. Make the first launch wait. */
+    if (!i) m->program_busy_until = m->time + 35;
+    return nor_write_bytes(ctx, reg, data, len);
+}
+
+UTEST(rcdtool, staged_pages_wait_for_completion_and_restore_one_status_byte) {
+    NorMock m;
+    RtkFlashSession s;
+    UT_ASSERT_EQ_INT(open_reference_macronix(&m, &s), 0);
+    UT_ASSERT_EQ_HEX(m.sr1, 0x00);
+    UT_ASSERT(!s.chip.has_sr2 && !s.chip.has_sr3);
+
+    uint8_t *expected = malloc(m.capacity);
+    UT_ASSERT_NOT_NULL(expected);
+    memcpy(expected, m.mem, m.capacity);
+    memset(expected + 0x012000, 0xff, 4096);
+    m.erase_ms = 80;
+    UT_ASSERT_EQ_INT(rtk_flash_erase_sector(&s, 0x012000), 0);
+    UT_ASSERT(m.time >= m.erase_busy_until);
+
+    uint8_t data[16 + 256 + 256 + 17];
+    for (size_t i = 0; i < sizeof(data); ++i) data[i] = (uint8_t)i;
+    memset(data + 16 + 256, 0xff, 256);
+    memcpy(expected + 0x0120f0, data, sizeof(data));
+    m.fifo_ready_at = m.time + 60;
+    m.program_ms = 80;
+    s.io.write_bytes = check_reference_page_transfer;
+    UT_ASSERT_EQ_INT(rtk_flash_program_page(&s, 0x0120f0, data, sizeof(data), 256), 0);
+    UT_ASSERT_EQ_U64(m.programs, 3);
+    UT_ASSERT(m.time >= m.program_busy_until);
+    UT_ASSERT_EQ_HEX(m.regs[0x6f], 0x92);
+    UT_ASSERT_EQ_INT(rtk_flash_verify_image(&s, expected, m.capacity, 128), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_finish(&s), 0);
+    UT_ASSERT(s.protection_restored && s.reset_confirmed);
+    UT_ASSERT_EQ_HEX(m.sr1, 0x90);
+    UT_ASSERT_EQ_HEX(m.nv_sr1, 0x90);
+    UT_ASSERT_EQ_HEX(m.sr2, 0x5a);
+    free(expected);
+    nor_free(&m);
+}
+
+UTEST(rcdtool, unavailable_fifo_times_out_before_programming) {
+    NorMock m;
+    RtkFlashSession s;
+    UT_ASSERT_EQ_INT(open_reference_macronix(&m, &s), 0);
+    m.fifo_ready_at = UINT64_MAX;
+    uint8_t data = 0;
+    UT_ASSERT_EQ_INT(rtk_flash_program_page(&s, 0, &data, 1, 1), -1);
+    UT_ASSERT_STR_CONTAINS(s.error, "register 6F, mask 10");
+    UT_ASSERT_EQ_U64(m.programs, 0);
+    UT_ASSERT(!s.image_unverified);
+    UT_ASSERT_EQ_INT(rtk_flash_finish(&s), 0);
+    UT_ASSERT(s.protection_restored && s.reset_confirmed);
+    nor_free(&m);
+}
+
+UTEST(rcdtool, stuck_page_completion_stops_the_next_page) {
+    NorMock m;
+    RtkFlashSession s;
+    UT_ASSERT_EQ_INT(open_reference_macronix(&m, &s), 0);
+    m.program_ms = 60000;
+    uint8_t data[257] = {0};
+    UT_ASSERT_EQ_INT(rtk_flash_program_page(&s, 0, data, sizeof(data), 256), -1);
+    UT_ASSERT_STR_CONTAINS(s.error, "register 6F, mask 20");
+    UT_ASSERT_EQ_U64(m.programs, 1);
+    UT_ASSERT(s.image_unverified);
+    UT_ASSERT_EQ_INT(rtk_flash_finish(&s), -1);
+    UT_ASSERT_EQ_U64(m.resets, 0);
+    nor_free(&m);
+}
+
+UTEST(rcdtool, stuck_erase_completion_stops_before_page_program) {
+    NorMock m;
+    RtkFlashSession s;
+    UT_ASSERT_EQ_INT(open_reference_macronix(&m, &s), 0);
+    uint8_t *original = malloc(m.capacity), *target = malloc(m.capacity);
+    UT_ASSERT_NOT_NULL(original);
+    UT_ASSERT_NOT_NULL(target);
+    memcpy(original, m.mem, m.capacity);
+    memcpy(target, original, m.capacity);
+    target[0x1000] ^= 1;
+    m.erase_ms = 60000;
+    UT_ASSERT_EQ_INT(rtk_flash_write_diff(&s, original, target, m.capacity, 128, 128, NULL, NULL, NULL), -1);
+    UT_ASSERT_STR_CONTAINS(s.error, "register 60, mask 01");
+    UT_ASSERT_EQ_U64(m.erases, 1);
+    UT_ASSERT_EQ_U64(m.programs, 0);
+    UT_ASSERT(s.image_unverified);
+    UT_ASSERT_EQ_INT(rtk_flash_finish(&s), -1);
+    UT_ASSERT_EQ_U64(m.resets, 0);
+    free(original);
+    free(target);
+    nor_free(&m);
+}
 
 UTEST(flash_policy, rejects_chip_erase_and_unenabled_writes) {
     NorMock m; RtkFlashSession s;

@@ -3,14 +3,15 @@
 #include "ioav_host.h"
 
 #define MAX_PRESERVE_RANGES 32
+#define G32X_BANK_SIZE 0x10000u
 #define G32X_SETTINGS_BANK_OFFSET 0x1a0000u
-#define G32X_SETTINGS_BANK_LENGTH 0x010000u
 
-static uint16_t sum16_data(NSData *data) {
+static uint32_t sum32_data(NSData *data) {
     const uint8_t *p = data.bytes;
+    size_t length = data.length;
     uint32_t sum = 0;
-    for (size_t i = 0; i < data.length; ++i) sum += p[i];
-    return (uint16_t)(sum & 0xffffu);
+    for (size_t i = 0; i < length; ++i) sum += p[i];
+    return sum;
 }
 
 typedef struct { uint8_t *buf; uint32_t capacity, done; } MemSink;
@@ -234,13 +235,53 @@ static uint32_t offline_erase_unit(NSString *dump, NSString *status_path, NSStri
     return marked ? marked->erase_size : 0;
 }
 
-static uint32_t report_plan(NSMutableDictionary *report, NSData *current, NSData *target,
-                            uint32_t unit, NSString **summary) {
+static NSString *report_bank_comparison(NSMutableDictionary *report, NSData *current,
+                                        NSData *image, NSData *target) {
+    const uint8_t *old = current.bytes, *raw = image.bytes, *merged = target.bytes;
+    uint32_t capacity = (uint32_t)current.length;
+    uint32_t raw_total = 0, effective_total = 0, matching_banks = 0;
+    NSMutableArray *banks = [NSMutableArray array];
+    NSMutableString *details = [NSMutableString string];
+    for (uint32_t offset = 0; offset < capacity; offset += G32X_BANK_SIZE) {
+        check_interrupted();
+        uint32_t length = MIN(G32X_BANK_SIZE, capacity - offset);
+        uint32_t raw_count = 0, effective_count = 0;
+        for (uint32_t i = offset; i < offset + length; ++i) {
+            raw_count += old[i] != raw[i];
+            effective_count += old[i] != merged[i];
+        }
+        uint32_t bank = offset / G32X_BANK_SIZE;
+        uint32_t kept = raw_count - effective_count;
+        [banks addObject:@{@"bank": @(bank), @"length_bytes": @(length),
+                           @"raw_differing_bytes": @(raw_count), @"preserved_differing_bytes": @(kept),
+                           @"effective_differing_bytes": @(effective_count)}];
+        raw_total += raw_count;
+        effective_total += effective_count;
+        if (raw_count) {
+            [details appendFormat:@"  Bank 0x%02X  %u differing bytes, %u preserved, %u after preservation.\n",
+                                  bank, raw_count, kept, effective_count];
+        } else {
+            ++matching_banks;
+        }
+    }
+    report[@"bank_comparison"] = @{@"bank_size_bytes": @(G32X_BANK_SIZE), @"banks": banks,
+                                   @"raw_differing_bytes": @(raw_total),
+                                   @"preserved_differing_bytes": @(raw_total - effective_total),
+                                   @"effective_differing_bytes": @(effective_total)};
+    return [NSString stringWithFormat:@"Raw image matches %u of %zu banks. "
+            @"%u differing bytes, %u preserved, %u after preservation.\n%@",
+            matching_banks, (size_t)banks.count, raw_total, raw_total - effective_total, effective_total, details];
+}
+
+static uint32_t report_plan(NSMutableDictionary *report, NSData *current, NSData *image,
+                            NSData *target, uint32_t unit, NSString **summary) {
     uint32_t capacity = (uint32_t)current.length;
     uint32_t small = rtk_flash_count_changed_sectors(current.bytes, target.bytes, capacity);
     report[@"sectors_changed"] = @(small);
     report[@"sectors_total"] = @(capacity / RTK_FLASH_SECTOR_SIZE);
-    *summary = @"";
+    NSString *comparison = report_bank_comparison(report, current, image, target);
+    NSMutableString *text = [NSMutableString stringWithFormat:@"RCDTool Big Bin CheckSum(0x) %@\n%@",
+                             report[@"rcdtool_big_bin_checksum"], comparison];
     if (unit) {
         NSMutableArray *offsets = [NSMutableArray new];
         const uint8_t *old = current.bytes, *next = target.bytes;
@@ -251,18 +292,18 @@ static uint32_t report_plan(NSMutableDictionary *report, NSData *current, NSData
         report[@"erase_units_planned"] = @(count);
         report[@"erase_bytes_planned"] = @(count * unit);
         report[@"erase_offsets"] = offsets;
-        *summary = [NSString stringWithFormat:@"Planned erase: %u units of %u bytes, %u bytes total.\n",
-                    count, unit, count * unit];
+        [text appendFormat:@"Planned erase: %u units of %u bytes, %u bytes total.\n", count, unit, count * unit];
     } else {
         uint32_t large = rtk_flash_count_units(current.bytes, target.bytes, capacity, RTK_FLASH_LARGE_SECTOR);
         report[@"erase_bytes_if_4k"] = @(small * RTK_FLASH_SECTOR_SIZE);
         if (capacity % RTK_FLASH_LARGE_SECTOR == 0) {
             report[@"erase_bytes_if_64k"] = @(large * RTK_FLASH_LARGE_SECTOR);
-            *summary = [NSString stringWithFormat:@"Erase geometry unknown: %u bytes with 4 KiB units, %u bytes with 64 KiB units.\n",
-                        small * RTK_FLASH_SECTOR_SIZE, large * RTK_FLASH_LARGE_SECTOR];
+            [text appendFormat:@"Erase geometry unknown: %u bytes with 4 KiB units, %u bytes with 64 KiB units.\n",
+                               small * RTK_FLASH_SECTOR_SIZE, large * RTK_FLASH_LARGE_SECTOR];
         }
         if (!small) report[@"erase_bytes_planned"] = @0;
     }
+    *summary = text;
     return small;
 }
 
@@ -522,7 +563,7 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
     RtkFlashRange preserves[MAX_PRESERVE_RANGES + 1];
     size_t preserve_count = 0;
     if (!overwrite_settings && (is_plan || is_flash)) {
-        preserves[preserve_count++] = (RtkFlashRange){G32X_SETTINGS_BANK_OFFSET, G32X_SETTINGS_BANK_LENGTH};
+        preserves[preserve_count++] = (RtkFlashRange){G32X_SETTINGS_BANK_OFFSET, G32X_BANK_SIZE};
     }
     for (size_t i = 0; i < custom_range_count; ++i) preserves[preserve_count++] = custom_ranges[i];
 
@@ -557,7 +598,10 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
             report[@"image_file"] = image_path;
             report[@"image_bytes"] = @(fw_image.length);
             report[@"image_sha256"] = sha_data(fw_image);
-            report[@"image_sum16"] = [NSString stringWithFormat:@"0x%04x", sum16_data(fw_image)];
+            uint32_t sum = sum32_data(fw_image);
+            report[@"image_sum16"] = [NSString stringWithFormat:@"0x%04x", sum & 0xffffu];
+            report[@"image_sum32"] = [NSString stringWithFormat:@"0x%08x", sum];
+            report[@"rcdtool_big_bin_checksum"] = [NSString stringWithFormat:@"%04X %04X", sum >> 16, sum & 0xffffu];
         }
         check_interrupted();
         if (offline_plan) {
@@ -587,11 +631,11 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                                                (uint32_t)cur.length, profile, report);
             check_interrupted();
             NSString *merged_hash = sha_data(merged);
-            NSString *erase_summary;
-            uint32_t changed = report_plan(report, cur, merged, unit, &erase_summary);
+            NSString *plan_summary;
+            uint32_t changed = report_plan(report, cur, fw_image, merged, unit, &plan_summary);
             check_interrupted();
             NSString *summary = [NSString stringWithFormat:@"%@Offline plan: %u / %u sectors differ; merged SHA-256: %@\n",
-                                 erase_summary, changed, (uint32_t)(cur.length / RTK_FLASH_SECTOR_SIZE), merged_hash];
+                                 plan_summary, changed, (uint32_t)(cur.length / RTK_FLASH_SECTOR_SIZE), merged_hash];
             if (!print_cli_text(STDOUT_FILENO, summary)) { exit_code = 6; @throw @"Could not write the offline plan to stdout."; }
             check_interrupted();
             report[@"offline_plan"] = @YES;
@@ -789,9 +833,11 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                             if (![current isEqualToData:on_disk]) {
                                 exit_code = 6; @throw @"Published backup differs from the verified flash reads.";
                             }
-                            printf("Verified backup saved: %s\n", backup_path.fileSystemRepresentation);
                             report[@"backup_verified"] = @YES;
                             report[@"backup_sha256"] = cur_sha;
+                            if (!print_cli_text(STDOUT_FILENO, [NSString stringWithFormat:@"Verified backup saved: %@\n", backup_path])) {
+                                exit_code = 6; @throw @"Could not print the backup path.";
+                            }
                         }
 
                         NSMutableData *merged = [fw_image mutableCopy];
@@ -800,15 +846,16 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                             exit_code = 2; @throw @"Preserve range out of bounds for flash capacity.";
                         }
                         NSString *merged_sha = sha_data(merged);
-                        NSString *erase_summary;
-                        uint32_t changed = report_plan(report, current, merged, unit, &erase_summary);
-                        fputs(erase_summary.UTF8String, stdout);
+                        NSString *plan_summary;
+                        uint32_t changed = report_plan(report, current, fw_image, merged, unit, &plan_summary);
                         report[@"merged_sha256"] = merged_sha;
+                        if (!print_cli_text(STDOUT_FILENO, plan_summary)) { exit_code = 6; @throw @"Could not write the plan to stdout."; }
 
                         if (is_plan) {
                             report[@"flash_modified"] = @NO;
-                            printf("Live plan: %u / %u sectors differ; merged SHA-256: %s\n",
-                                   changed, chip.capacity / RTK_FLASH_SECTOR_SIZE, merged_sha.UTF8String);
+                            NSString *result = [NSString stringWithFormat:@"Live plan: %u / %u sectors differ; merged SHA-256: %@\n",
+                                                changed, chip.capacity / RTK_FLASH_SECTOR_SIZE, merged_sha];
+                            if (!print_cli_text(STDOUT_FILENO, result)) { exit_code = 6; @throw @"Could not write the plan to stdout."; }
                             exit_code = 0;
                         } else if (changed == 0) {
                             report[@"flash_modified"] = @NO;

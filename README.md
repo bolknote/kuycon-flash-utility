@@ -55,6 +55,8 @@ Obtain a firmware image for your exact G32X hardware revision from your supplier
 
 When the backup’s own report establishes the erase size, `plan.json` lists the offsets and total bytes that the update would erase. For older backups with unknown geometry, the planner gives estimates for 4 KiB and 64 KiB erase units. The plan preserves settings bank `0x1A` by default.
 
+The plan also compares the raw files in 64 KiB banks. On the tested G32X, the supplier image and the backup matched in 31 of 32 banks. All 5,378 differing bytes were in bank `0x1A`. Keeping those settings reduced the planned erase to zero bytes. The image’s RCDTool `Big Bin CheckSum` was `16DB 4D6E`. Use this value to compare the candidate with a Windows report and SHA-256 to identify the complete file.
+
 An offline plan can use a completed fast capture. Its report records `source_dump_verified: false`. The writer always takes a fresh backup with full bytewise and block verification, including when the candidate appears to match the installed image.
 
 ## Write an update (experimental)

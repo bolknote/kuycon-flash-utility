@@ -406,6 +406,74 @@ class TestFlashCLI(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(rep.read_text())['erase_bytes_planned'], amount)
 
+    def test_rcdtool_checksum_and_settings_only_bank_comparison(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dump, image = root / 'dump.bin', root / 'image.bin'
+            data = bytearray(0x200000)
+            data[-256:] = b'\xff' * 256
+            dump.write_bytes(data)
+            data[0x1a0000:0x1a0002] = b'\xff\x03'  # 257 * 255 + 3 = 0x00010002
+            image.write_bytes(data)
+            for name, options, kept in [('default', [], 2), ('overwrite', ['--overwrite-settings'], 0)]:
+                with self.subTest(name=name):
+                    path = root / f'{name}.json'
+                    result = run_bin(TEST_FLASH, '--cli', 'plan', str(image), '--from-dump', str(dump),
+                                     '--allow-missing-markers', '--report', str(path), *options)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = json.loads(path.read_bytes())
+                    self.assertEqual(report['image_sum16'], '0x0002')
+                    self.assertEqual(report['image_sum32'], '0x00010002')
+                    self.assertEqual(report['rcdtool_big_bin_checksum'], '0001 0002')
+                    self.assertIn(b'Big Bin CheckSum(0x) 0001 0002', result.stdout)
+                    self.assertIn(b'Raw image matches 31 of 32 banks', result.stdout)
+                    self.assertIn(f'Bank 0x1A  2 differing bytes, {kept} preserved, {2 - kept} after preservation'
+                                  .encode(), result.stdout)
+                    self.assertNotIn(b'Bank 0x00', result.stdout)
+                    comparison = report['bank_comparison']
+                    self.assertEqual(comparison['bank_size_bytes'], 65536)
+                    self.assertEqual(comparison['raw_differing_bytes'], 2)
+                    self.assertEqual(comparison['preserved_differing_bytes'], kept)
+                    self.assertEqual(comparison['effective_differing_bytes'], 2 - kept)
+                    self.assertEqual(len(comparison['banks']), 32)
+                    for index, bank in enumerate(comparison['banks']):
+                        self.assertEqual(bank, {'bank': index, 'length_bytes': 65536,
+                                               'raw_differing_bytes': 2 if index == 0x1a else 0,
+                                               'preserved_differing_bytes': kept if index == 0x1a else 0,
+                                               'effective_differing_bytes': 2 - kept if index == 0x1a else 0})
+                    self.assertEqual(report['erase_bytes_if_4k'], 0 if kept else 4096)
+                    self.assertEqual(report['i2c_writes'], 0)
+
+    def test_overlapping_preserves_and_partial_final_bank(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dump, image = root / 'dump.bin', root / 'image.bin'
+            data = bytearray(0x201000)
+            data[0xffff] = 5  # Both files sum to five despite differing in five places.
+            dump.write_bytes(data)
+            for offset in (0xffff, 0x10000, 0x10001, 0x11000, len(data) - 1):
+                data[offset] = 1
+            image.write_bytes(data)
+            path = root / 'plan.json'
+            result = run_bin(TEST_FLASH, '--cli', 'plan', str(image), '--from-dump', str(dump),
+                             '--allow-missing-markers', '--preserve-range', '0xf000:0x2000',
+                             '--preserve-range', '0x10000:0x1000', '--report', str(path))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(path.read_bytes())
+            comparison = report['bank_comparison']
+            self.assertEqual(report['image_sum32'], '0x00000005')
+            self.assertNotEqual(report['image_sha256'], report['current_sha256'])
+            self.assertEqual(comparison['raw_differing_bytes'], 5)
+            self.assertEqual(comparison['preserved_differing_bytes'], 3)
+            self.assertEqual(comparison['effective_differing_bytes'], 2)
+            banks = comparison['banks']
+            self.assertEqual(len(banks), 33)
+            self.assertEqual([(b['bank'], b['raw_differing_bytes'], b['effective_differing_bytes'])
+                              for b in banks if b['raw_differing_bytes']], [(0, 1, 0), (1, 3, 1), (32, 1, 1)])
+            self.assertEqual(banks[-1]['length_bytes'], 4096)
+            self.assertEqual(report['erase_bytes_if_4k'], 8192)
+            self.assertIn(b'Raw image matches 30 of 33 banks', result.stdout)
+
 
 class TestSavedSFDP(unittest.TestCase):
     def setUp(self):
@@ -469,6 +537,9 @@ class TestSavedSFDP(unittest.TestCase):
             with self.subTest(backup_has_vendor_table='sfdp_tables' in backup):
                 result, report = self.plan(backup, 'MX25V1606F', status)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(b'Raw image matches 32 of 32 banks', result.stdout)
+                self.assertEqual(report['bank_comparison']['raw_differing_bytes'], 0)
+                self.assertEqual(report['bank_comparison']['effective_differing_bytes'], 0)
                 self.assertEqual(report['erase_unit_bytes'], 4096)
                 self.assertEqual(report['geometry_source'], 'backup_report')
                 self.assertNotIn('status_identity_matched', report)

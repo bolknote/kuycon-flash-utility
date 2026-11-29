@@ -411,6 +411,10 @@ UTEST(flash_flow, status_and_offline_and_live_plan_never_modify_flash) {
     NSDictionary *pl = load_json(p_live);
     UT_ASSERT([pl[@"flash_modified"] isEqual:@NO]);
     UT_ASSERT_EQ_INT([pl[@"sectors_changed"] intValue], 3);
+    UT_ASSERT([po[@"image_sum32"] isEqual:pl[@"image_sum32"]]);
+    UT_ASSERT([po[@"bank_comparison"][@"raw_differing_bytes"] isEqual:pl[@"bank_comparison"][@"raw_differing_bytes"]]);
+    UT_ASSERT_EQ_INT([po[@"bank_comparison"][@"preserved_differing_bytes"] intValue], 8192);
+    UT_ASSERT_EQ_INT([pl[@"bank_comparison"][@"preserved_differing_bytes"] intValue], 4096);
     UT_ASSERT_EQ_U64(fenv.erases, 0u);
     UT_ASSERT_EQ_U64(fenv.programs, 0u);
 
@@ -453,6 +457,9 @@ UTEST(flash_flow, full_guarded_flash_with_backup_preserve_verify_and_reconnect) 
     UT_ASSERT([rep[@"final_verify_matched"] isEqual:@YES]);
     UT_ASSERT([rep[@"protection_restored"] isEqual:@YES]);
     UT_ASSERT([rep[@"reset_confirmed"] isEqual:@YES]);
+    UT_ASSERT_EQ_INT([rep[@"bank_comparison"][@"preserved_differing_bytes"] intValue], 8192);
+    UT_ASSERT_EQ_INT([rep[@"bank_comparison"][@"banks"][0x1a][@"raw_differing_bytes"] intValue], 4096);
+    UT_ASSERT_EQ_INT([rep[@"bank_comparison"][@"banks"][0x1a][@"effective_differing_bytes"] intValue], 0);
     UT_ASSERT_EQ_INT([rep[@"sectors_erased"] intValue], 2);
     UT_ASSERT_EQ_INT([rep[@"sectors_verified"] intValue], 2);
     UT_ASSERT_EQ_INT([rep[@"service_reopens_after_reset"] intValue], 1);

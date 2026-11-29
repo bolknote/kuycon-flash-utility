@@ -106,6 +106,18 @@ A legacy backup report containing just the basic parameter table can establish t
 
 The default plan preserves settings bank 1A. sectors_changed counts differing logical 4 KiB sectors after preservation. When the physical geometry is known, erase_offsets lists byte offsets, erase_unit_bytes gives the size of each unit and erase_bytes_planned is the total for the forward write. Use --overwrite-settings to include bank 1A.
 
+Both plan and flash include bank_comparison in their JSON reports. Each row in banks gives the zero-based bank index, length_bytes and three byte counts. raw_differing_bytes compares the current contents with the input file. preserved_differing_bytes counts differences covered by the settings or custom preserve ranges. effective_differing_bytes counts differences in the resulting target. The same fields at the top of bank_comparison give totals. Each bank spans 65,536 bytes, with a shorter final row for a partial bank. The erase totals account for the entire physical units that contain changes.
+
+image_sum32 is the unsigned sum of every byte in the raw input file, modulo 2^32. rcdtool_big_bin_checksum formats it as two uppercase four-digit hex groups, high word first. This matches RCDTool's four-byte Big Bin CheckSum with trailing FF bytes included and reserved ranges counted (ucBigBinCheckSumByteCount=4, bFileLenIncludeFF=1, bCheckSumCareReserve=0). image_sum16 is the low word. Use image_sha256 to identify the complete candidate.
+
+To cross-check a raw backup saved by Read Total and Save Total in RCDTool's Flash panel, use captures from the same physical monitor with the same stored settings. For the tested 2 MiB part, each file should contain 2,097,152 bytes. Compare the complete files, including bank 1A.
+
+  wc -c mac-backup.bin windows-backup.bin
+  shasum -a 256 mac-backup.bin windows-backup.bin
+  cmp mac-backup.bin windows-backup.bin
+
+cmp exits successfully when every byte and the lengths match. For a bank breakdown, run g32x-flash plan windows-backup.bin --from-dump mac-backup.bin and inspect the raw differences.
+
 The writer always compares full bytewise and block reads, checks G32X firmware markers and reads back the published backup before it can accept an unchanged image. When an update is needed it reconfirms the chip profile, updates whole changed erase units, verifies the full merged image and restores the saved protection settings. The supported Winbond and GigaDevice profiles use volatile status writes for the temporary unlock. After an interruption, the writer waits for the flash to finish its current operation before restoring protection or checking chip identity for rollback. If protection cannot be verified, it keeps the controller in ISP.
 
 On cancellation or a write/verification error, the writer restores potentially touched erase units from the backup. If readback disagrees for one unit, it records the failed unit, checks ISP mode, idle state and chip identity, restores any individual lock, and continues with the other touched units. A transport error, a timeout, a failed lock restoration or a changed identity stops further array operations. A successful rollback requires a full-image comparison. A controller restart requires a verified image and verified protection.
@@ -133,6 +145,13 @@ Protocol and ABI references
 
 The supplied G32X_20250818_0x4D6E.bin contains the flash identification driver at 860768B0, the FF60–FF7F map and reset through FFEE. The ISP entry and read packets were compared with Comm.dll and WinIspPlugIn.dll from the Realtek engine distributed by MSI.
 https://download.msi.com/archive/frm_exe/monitor/FW-MAG-271QPX-QD-OLED-E2_MAG-321UP-QD-OLED_v1.0.6.zip
+
+The direct ISP path was also checked in RCDTool 1.5.0.0, PlugIn_ISP.dll 1.2.10.0 (SHA-256 fedbc34632785569c4b86f23bb874d7e6896ae47e3a2d248d8aa437db9ccb586). The following offsets are relative virtual addresses within that DLL.
+
+- At 0x16910 the page loop stages aligned 256-byte pages and skips all-FF pages. The direct branch at 0x16B9A sets the address before the FIFO transfer, waits for FIFO ready and waits for program completion after launch. The short transfer at 0x16F51 encodes length minus one. The macOS writer also splits transfers at page boundaries when its transport chunk is smaller.
+- At 0x166CA the direct sector erase selects opcode 20h and polls the controller's erase command until it completes. At 0x10E76 the status write checks the profile's register count, sends one status byte for the two matching Macronix profiles, then polls for controller completion at 0x1149D. Our writer also waits for the NOR status write to finish and restores the protection bits it originally read.
+- At 0x35204 the Big Bin CheckSum routine sums the selected file bytes. The four-byte display at 0x35260 splits the result into high and low words.
+- Both MX25L1606_E and MX25V1606F in FlashSet.dat have ID C2 20 15 and one status byte. The reported erase size and automatic write profile on our G32X come from its SFDP capture. The rcdtool model tests cover delayed and stalled completion, the address and length at FIFO load, and restoration of a partially protected initial state. Physical programming and rollback remain untested.
 
 IOAVService ABI and EDID enumeration
 https://github.com/waydabber/m1ddc
