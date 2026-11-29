@@ -373,6 +373,28 @@ UTEST(flash_flow, status_and_offline_and_live_plan_never_modify_flash) {
     UT_ASSERT_EQ_U64(fenv.erases, 0u);
     UT_ASSERT_EQ_U64(fenv.programs, 0u);
 
+    /* 1c. Status command prints SR2 and SR3 on stdout and JSON when present. */
+    reset_fenv();
+    fenv.id[0] = 0xef; fenv.id[1] = 0x40; fenv.id[2] = 0x15;
+    fenv.sr1 = 0x1c; fenv.sr2 = 0x42; fenv.sr3 = 0x64;
+    NSString *st_wb = [dir stringByAppendingPathComponent:@"status_wb.json"];
+    NSString *st_out = [dir stringByAppendingPathComponent:@"status_wb.txt"];
+    int saved_out = dup(STDOUT_FILENO), cap_fd = open(st_out.fileSystemRepresentation, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    UT_ASSERT(cap_fd >= 0);
+    dup2(cap_fd, STDOUT_FILENO);
+    const char *wb_argv[] = {"g32x-flash", "status", "--chip-model", "W25Q16JV-IQ", "--report", st_wb.fileSystemRepresentation};
+    int wb_rc = g32x_flash_main(6, wb_argv);
+    fflush(stdout);
+    dup2(saved_out, STDOUT_FILENO); close(saved_out); close(cap_fd);
+    UT_ASSERT_EQ_INT(wb_rc, 0);
+    NSString *wb_text = [NSString stringWithContentsOfFile:st_out encoding:NSUTF8StringEncoding error:nil];
+    UT_ASSERT_STR_CONTAINS(wb_text.UTF8String, "SR1=1C, SR2=42, SR3=64");
+    NSDictionary *sr_wb = load_json(st_wb);
+    UT_ASSERT_EQ_INT([sr_wb[@"status_sr2"] intValue], 0x42);
+    UT_ASSERT_EQ_INT([sr_wb[@"status_sr3"] intValue], 0x64);
+    UT_ASSERT([sr_wb[@"wps_individual_locks"] isEqual:@YES]);
+    reset_fenv();
+
     /* 2. Offline plan (default preserves bank 1A, plus custom preserve bank 1D -> only 2 sectors). */
     NSString *p_off = [dir stringByAppendingPathComponent:@"plan_off.json"];
     UT_ASSERT_EQ_INT(run_flash_quiet(@[@"plan", @"--image", fw, @"--from-dump", dump,
@@ -730,6 +752,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     int rc;
     if (argc > 1 && !strcmp(argv[1], "--cli")) {
         reset_fenv();
+        test_skip_sigaction = false;
         fenv.has_sfdp = true;
         load_g32x_sfdp(fenv.sfdp);
         fenv.scur = 0xff;

@@ -76,35 +76,49 @@ static bool same_sfdp_table(const RtkSfdpTable *a, const RtkSfdpTable *b) {
            a->raw_data_len == b->raw_data_len && !memcmp(a->raw_data, b->raw_data, a->raw_data_len);
 }
 
+static bool is_json_bool(id value) {
+    return value && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+}
+
+static bool json_bool_is(id value, bool expected) {
+    return is_json_bool(value) && [value boolValue] == expected;
+}
+
+static bool json_uint_is(id value, unsigned long long expected) {
+    return [value isKindOfClass:NSNumber.class] && !is_json_bool(value) &&
+           [value isEqual:@(expected)];
+}
+
 /* Older reports contain just the header and BFPT, or no SFDP capture at all. */
 static bool read_saved_sfdp(NSDictionary *metadata, uint32_t capacity, RtkSfdpInfo *sf) {
     id supported = metadata[@"sfdp_supported"];
     NSString *header_hex = metadata[@"sfdp_header_hex"];
     NSString *bfpt_hex = metadata[@"sfdp_bfpt_hex"];
     NSArray *tables = metadata[@"sfdp_tables"];
-    if (!supported && !header_hex && !bfpt_hex && !tables) return false;
-    if (![supported isEqual:@YES] && ![supported isEqual:@NO])
+    id header_count = metadata[@"sfdp_header_count"];
+    if (!supported && !header_hex && !bfpt_hex && !tables && !header_count) return false;
+    if (!is_json_bool(supported))
         @throw @"Invalid saved SFDP support flag.";
 
     uint8_t header[16];
     memset(header, 0xff, sizeof(header));
-    if ((header_hex || [supported isEqual:@YES]) && !read_hex(header_hex, header, sizeof(header)))
+    if ((header_hex || json_bool_is(supported, true)) && !read_hex(header_hex, header, sizeof(header)))
         @throw @"Invalid saved SFDP header.";
-    if ([supported isEqual:@NO]) {
+    if (json_bool_is(supported, false)) {
         if (bfpt_hex || tables || !rtk_sfdp_header_is_blank(header) ||
             rtk_flash_parse_sfdp(header, NULL, 0, sf))
             @throw @"Saved SFDP support flag conflicts with the supplied tables or header.";
-        return true;
+    } else {
+        uint8_t bfpt[sizeof(sf->raw_bfpt)];
+        size_t length = MIN((size_t)header[11] * 4u, sizeof(bfpt));
+        if (!length || !read_hex(bfpt_hex, bfpt, length) ||
+            rtk_flash_parse_sfdp(header, bfpt, length, sf) || !sf->supported || sf->raw_bfpt_len != length)
+            @throw @"Saved SFDP table is invalid or conflicts with the dump capacity.";
+        const char *density_error = rtk_sfdp_capacity_error(sf, capacity);
+        if (density_error) @throw [NSString stringWithUTF8String:density_error];
     }
-
-    uint8_t bfpt[sizeof(sf->raw_bfpt)];
-    size_t length = MIN((size_t)header[11] * 4u, sizeof(bfpt));
-    if (!length || !read_hex(bfpt_hex, bfpt, length) ||
-        rtk_flash_parse_sfdp(header, bfpt, length, sf) || !sf->supported || sf->raw_bfpt_len != length)
-        @throw @"Saved SFDP table is invalid or conflicts with the dump capacity.";
-    const char *density_error = rtk_sfdp_capacity_error(sf, capacity);
-    if (density_error) @throw [NSString stringWithUTF8String:density_error];
-    if (metadata[@"sfdp_header_count"] && ![metadata[@"sfdp_header_count"] isEqual:@(sf->header_count)])
+    if (header_count && (!json_uint_is(header_count, sf->header_count) ||
+                         CFNumberIsFloatType((__bridge CFNumberRef)header_count)))
         @throw @"Invalid saved SFDP header count.";
     if (!tables) return true;
     if (![tables isKindOfClass:NSArray.class] || tables.count != MIN(sf->header_count, RTK_SFDP_MAX_TABLES))
@@ -139,26 +153,27 @@ static uint32_t offline_erase_unit(NSString *dump, NSString *status_path, NSStri
         bool writer = [manifest[@"command"] isEqual:@"flash"];
         if ((!writer && ![manifest[@"command"] isEqual:@"dump"]) ||
             ![manifest[writer ? @"backup_sha256" : @"sha256"] isEqual:hash] ||
-            ![manifest[@"capacity_bytes"] isEqual:@(capacity)])
+            !json_uint_is(manifest[@"capacity_bytes"], capacity))
             @throw @"The adjacent backup report does not match the supplied dump.";
-        bool verified = [manifest[writer ? @"backup_verified" : @"dump_verified"] isEqual:@YES];
+        bool verified = json_bool_is(manifest[writer ? @"backup_verified" : @"dump_verified"], true);
         if (!verified) {
             /* A completed fast capture is suitable for an offline comparison. */
-            if (writer || ![manifest[@"dump_verified"] isEqual:@NO] ||
+            if (writer || !json_bool_is(manifest[@"dump_verified"], false) ||
                 ![manifest[@"backup_verification_method"] isEqual:@"two_block_sizes"] ||
-                ![manifest[@"two_full_reads_identical"] isEqual:@YES] ||
-                ![manifest[@"g32x_firmware_markers_found"] isEqual:@YES] ||
+                !json_bool_is(manifest[@"two_full_reads_identical"], true) ||
+                !json_bool_is(manifest[@"g32x_firmware_markers_found"], true) ||
                 ![manifest[@"verification_sha256"] isEqual:hash] ||
                 ![manifest[@"dump_file"] isKindOfClass:NSString.class] || ![manifest[@"dump_file"] length])
                 @throw @"The adjacent backup report does not describe a completed capture.";
-            fprintf(stderr, "Planning from a fast capture. The full dump has no bytewise verification.\n");
+            print_cli_text(STDERR_FILENO, @"Planning from a fast capture. The full dump has no bytewise verification.\n");
+            check_interrupted();
         }
         report[@"source_dump_verified"] = @(verified);
         break;
     }
     NSDictionary *status = status_path ? read_report(status_path) : nil;
-    if (status && (![status[@"command"] isEqual:@"status"] || ![status[@"success"] isEqual:@YES] ||
-                   ![status[@"capacity_bytes"] isEqual:@(capacity)]))
+    if (status && (![status[@"command"] isEqual:@"status"] || !json_bool_is(status[@"success"], true) ||
+                   !json_uint_is(status[@"capacity_bytes"], capacity)))
         @throw @"Expected a successful status report of matching capacity.";
     NSDictionary *metadata = status ?: manifest;
     uint8_t id_bytes[3];
@@ -214,17 +229,18 @@ static uint32_t offline_erase_unit(NSString *dump, NSString *status_path, NSStri
         }
     }
     if (status && !marked)
-        fprintf(stderr, "The separate status capture cannot establish erase geometry for this dump.\n");
+        print_cli_text(STDERR_FILENO, @"The separate status capture cannot establish erase geometry for this dump.\n");
     if (marked) report[@"geometry_source"] = @"marking";
     return marked ? marked->erase_size : 0;
 }
 
 static uint32_t report_plan(NSMutableDictionary *report, NSData *current, NSData *target,
-                            uint32_t unit) {
+                            uint32_t unit, NSString **summary) {
     uint32_t capacity = (uint32_t)current.length;
     uint32_t small = rtk_flash_count_changed_sectors(current.bytes, target.bytes, capacity);
     report[@"sectors_changed"] = @(small);
     report[@"sectors_total"] = @(capacity / RTK_FLASH_SECTOR_SIZE);
+    *summary = @"";
     if (unit) {
         NSMutableArray *offsets = [NSMutableArray new];
         const uint8_t *old = current.bytes, *next = target.bytes;
@@ -235,18 +251,36 @@ static uint32_t report_plan(NSMutableDictionary *report, NSData *current, NSData
         report[@"erase_units_planned"] = @(count);
         report[@"erase_bytes_planned"] = @(count * unit);
         report[@"erase_offsets"] = offsets;
-        printf("Planned erase: %u units of %u bytes, %u bytes total.\n", count, unit, count * unit);
+        *summary = [NSString stringWithFormat:@"Planned erase: %u units of %u bytes, %u bytes total.\n",
+                    count, unit, count * unit];
     } else {
         uint32_t large = rtk_flash_count_units(current.bytes, target.bytes, capacity, RTK_FLASH_LARGE_SECTOR);
         report[@"erase_bytes_if_4k"] = @(small * RTK_FLASH_SECTOR_SIZE);
         if (capacity % RTK_FLASH_LARGE_SECTOR == 0) {
             report[@"erase_bytes_if_64k"] = @(large * RTK_FLASH_LARGE_SECTOR);
-            printf("Erase geometry unknown: %u bytes with 4 KiB units, %u bytes with 64 KiB units.\n",
-                   small * RTK_FLASH_SECTOR_SIZE, large * RTK_FLASH_LARGE_SECTOR);
+            *summary = [NSString stringWithFormat:@"Erase geometry unknown: %u bytes with 4 KiB units, %u bytes with 64 KiB units.\n",
+                        small * RTK_FLASH_SECTOR_SIZE, large * RTK_FLASH_LARGE_SECTOR];
         }
         if (!small) report[@"erase_bytes_planned"] = @0;
     }
     return small;
+}
+
+static bool read_confirmation(void) {
+    int fd = STDIN_FILENO;
+    int flags = make_nonblocking(fd);
+    if (flags < 0) return false;
+    char reply[sizeof("yes\n")] = {0};
+    size_t used = 0;
+    while (used < sizeof(reply) - 1 && wait_for_stdio(fd, POLLIN)) {
+        ssize_t n = read(fd, reply + used, 1);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n != 1) break;
+        ++used;
+        if (reply[used - 1] == '\n') break;
+    }
+    return restore_stdio_flags(fd, flags) && !interrupted &&
+           (!strcasecmp(reply, "y\n") || !strcasecmp(reply, "yes\n"));
 }
 
 static void flash_progress_cb(void *ctx, uint32_t sector, uint32_t done, uint32_t total) {
@@ -424,6 +458,7 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
     NSString *backup_path = options[@"--backup"] ?: (is_flash ? default_backup_path() : nil);
     NSString *backup_partial = backup_path ? [backup_path stringByAppendingString:@".partial"] : nil;
     NSString *from_dump_path = options[@"--from-dump"];
+    bool offline_plan = is_plan && from_dump_path != nil;
     NSString *report_path = options[@"--report"];
     if (is_flash && !report_path) report_path = [backup_path stringByAppendingString:@".flash.json"];
     NSString *report_partial = [report_path stringByAppendingString:@".partial"];
@@ -497,23 +532,15 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
     FILE *trace = NULL;
     NSArray<NSString *> *guards = nil;
     NSMutableArray<NSString *> *owned_guards = [NSMutableArray new];
+    install_signal_handlers();
     if (report_path && (report_fd = reserve_report(report_path, report_partial)) < 0) {
         fprintf(stderr, "Could not create report %s: %s\n", report_path.fileSystemRepresentation, strerror(errno));
-        return 6;
+        return interrupted ? 130 : 6;
     }
 
     NSMutableDictionary *report = [@{@"tool_version": @"0.1", @"command": command,
                                     @"started_utc": utc_now(), @"i2c_address_7bit": @74,
                                     @"success": @NO} mutableCopy];
-    if (is_flash) fprintf(stderr, "Backup: %s\nReport: %s\n", backup_path.fileSystemRepresentation, report_path.fileSystemRepresentation);
-    if (model) report[@"marked_chip_model"] = model;
-    if (fw_image) {
-        report[@"image_file"] = image_path;
-        report[@"image_bytes"] = @(fw_image.length);
-        report[@"image_sha256"] = sha_data(fw_image);
-        report[@"image_sum16"] = [NSString stringWithFormat:@"0x%04x", sum16_data(fw_image)];
-    }
-
     Native native = {.registry_lock_fd = -1, .delay_us = delay};
     RtkFlashSession session;
     rtk_flash_init(&session, (RtkFlashIO){
@@ -523,7 +550,17 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
 
     int exit_code = 3;
     @try {
-        if (is_plan && from_dump_path) {
+        check_interrupted();
+        if (is_flash) print_cli_text(STDERR_FILENO, [NSString stringWithFormat:@"Backup: %@\nReport: %@\n", backup_path, report_path]);
+        if (model) report[@"marked_chip_model"] = model;
+        if (fw_image) {
+            report[@"image_file"] = image_path;
+            report[@"image_bytes"] = @(fw_image.length);
+            report[@"image_sha256"] = sha_data(fw_image);
+            report[@"image_sum16"] = [NSString stringWithFormat:@"0x%04x", sum16_data(fw_image)];
+        }
+        check_interrupted();
+        if (offline_plan) {
             /* 100% offline planning against an existing dump file (no IOKit needed). */
             struct stat st;
             if (stat(from_dump_path.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode) ||
@@ -534,6 +571,7 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                 exit_code = 2; @throw @"Image size conflicts with the marked chip model.";
             }
             NSData *cur = [NSData dataWithContentsOfFile:from_dump_path];
+            check_interrupted();
             if (!cur || cur.length != fw_image.length) {
                 exit_code = 6; @throw @"Offline dump file could not be read or size differs from image.";
             }
@@ -543,25 +581,33 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                 exit_code = 2; @throw @"Preserve range out of bounds for image size.";
             }
             NSString *current_hash = sha_data(cur);
+            check_interrupted();
             exit_code = 2;
             uint32_t unit = offline_erase_unit(from_dump_path, options[@"--status-report"], current_hash,
                                                (uint32_t)cur.length, profile, report);
-            uint32_t changed = report_plan(report, cur, merged, unit);
+            check_interrupted();
+            NSString *merged_hash = sha_data(merged);
+            NSString *erase_summary;
+            uint32_t changed = report_plan(report, cur, merged, unit, &erase_summary);
+            check_interrupted();
+            NSString *summary = [NSString stringWithFormat:@"%@Offline plan: %u / %u sectors differ; merged SHA-256: %@\n",
+                                 erase_summary, changed, (uint32_t)(cur.length / RTK_FLASH_SECTOR_SIZE), merged_hash];
+            if (!print_cli_text(STDOUT_FILENO, summary)) { exit_code = 6; @throw @"Could not write the offline plan to stdout."; }
+            check_interrupted();
             report[@"offline_plan"] = @YES;
             report[@"current_sha256"] = current_hash;
-            report[@"merged_sha256"] = sha_data(merged);
+            report[@"merged_sha256"] = merged_hash;
             report[@"flash_modified"] = @NO;
-            printf("Offline plan: %u / %u sectors differ; merged SHA-256: %s\n",
-                   changed, (uint32_t)(cur.length / RTK_FLASH_SECTOR_SIZE),
-                   sha_data(merged).UTF8String);
             exit_code = 0;
         } else {
             if (!load_api()) @throw @"IOAVService API unavailable. This version requires Apple Silicon.";
             NSArray *inventory = displays();
+            check_interrupted();
             if (!inventory) @throw @"Could not enumerate display services.";
             report[@"displays"] = inventory;
             if (is_list) {
                 if (!print_display_list(inventory)) { exit_code = 6; @throw @"Could not write display list to stdout."; }
+                check_interrupted();
                 exit_code = 0;
             } else {
                 NSMutableArray *matches = [NSMutableArray new];
@@ -585,16 +631,18 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                 if (display_has_pending_image(guards))
                     @throw @"An unfinished update requires verified service recovery. See its backup and report.";
                 if (is_flash && !confirm_flash) {
-                    fprintf(stderr, "Back up and update %s (%s) from %s? [y/N] ",
-                            [target[@"name"] UTF8String], [target[@"service_id"] UTF8String],
-                            image_path.fileSystemRepresentation);
-                    fflush(stderr);
-                    char reply[16];
-                    if (!fgets(reply, sizeof(reply), stdin) ||
-                        (strcasecmp(reply, "y\n") && strcasecmp(reply, "yes\n"))) {
+                    check_interrupted();
+                    NSString *prompt = [NSString stringWithFormat:@"Back up and update %@ (%@) from %@? [y/N] ",
+                                        target[@"name"], target[@"service_id"], image_path];
+                    if (!print_cli_text(STDERR_FILENO, prompt)) {
+                        check_interrupted();
+                        exit_code = 6; @throw @"Could not display the update confirmation.";
+                    }
+                    if (!read_confirmation()) {
                         exit_code = 130; @throw @"Update cancelled before ISP entry.";
                     }
                 }
+                check_interrupted();
                 if (!open_locked_display(&native, target))
                     @throw @"Could not lock the display service or verify its EDID.";
                 native.identity = (CFDictionaryRef)CFRetain((__bridge CFDictionaryRef)target);
@@ -621,15 +669,7 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                             kIOPMAssertionLevelOn, CFSTR("G32X ISP flash"), &system_awake))
                     @throw @"Could not prevent automatic sleep; ISP was not entered.";
                 report[@"idle_sleep_prevented_during_session"] = @YES;
-#ifdef G32X_TESTING
-                if (!test_skip_sigaction) {
-#endif
-                struct sigaction action = {0}; action.sa_handler = stop_signal;
-                sigemptyset(&action.sa_mask);
-                sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL); sigaction(SIGHUP, &action, NULL);
-#ifdef G32X_TESTING
-                }
-#endif
+                if (interrupted) { exit_code = 130; @throw @"Interrupted before ISP entry."; }
                 if (is_recover) {
                     if (rtk_flash_recover(&session)) {
                         if (session.reset_attempted) exit_code = 7;
@@ -678,6 +718,8 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                         printf("JEDEC: %02X %02X %02X (%s, %u bytes), REMS=%02X %02X, RES=%02X, SR1=%02X",
                                chip.jedec[0], chip.jedec[1], chip.jedec[2], chip.family, chip.capacity,
                                probe.rems[0], probe.rems[1], probe.res, st.sr1);
+                        if (st.has_sr2) printf(", SR2=%02X", st.sr2);
+                        if (st.has_sr3) printf(", SR3=%02X", st.sr3);
                         if (probe.has_scur) printf(", SCUR=%02X", probe.scur);
                         if (probe.sfdp.supported) {
                             printf(", SFDP=%u.%u (density=%u, 4KiB_0x20=%s, tables=%zu)\n",
@@ -758,7 +800,9 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                             exit_code = 2; @throw @"Preserve range out of bounds for flash capacity.";
                         }
                         NSString *merged_sha = sha_data(merged);
-                        uint32_t changed = report_plan(report, current, merged, unit);
+                        NSString *erase_summary;
+                        uint32_t changed = report_plan(report, current, merged, unit, &erase_summary);
+                        fputs(erase_summary.UTF8String, stdout);
                         report[@"merged_sha256"] = merged_sha;
 
                         if (is_plan) {
@@ -842,10 +886,15 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
         }
     } @catch (id reason) {
         NSString *text = [reason isKindOfClass:[NSString class]] ? reason : [reason description];
+        if ((is_list || offline_plan) && interrupted) text = @"Interrupted.";
         report[@"error"] = text;
-        fprintf(stderr, "Error: %s\n", text.UTF8String);
+        print_cli_text(STDERR_FILENO, [NSString stringWithFormat:@"Error: %@\n", text]);
     } @finally {
         bool interrupted_before_cleanup = (interrupted != 0);
+        if (interrupted_before_cleanup && (is_list || offline_plan) && !exit_code) {
+            exit_code = 130;
+            report[@"error"] = @"Interrupted.";
+        }
         if (session.entry_attempted && (!session.reset_confirmed || session.protection_pending)) {
             fprintf(stderr, "Finishing ISP session…\n");
             if (rtk_flash_finish(&session)) {

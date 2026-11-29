@@ -165,7 +165,12 @@ static int read_sfdp_pair(void *context, uint32_t address, uint8_t pair[2]) {
 
 int rtk_read_sfdp(RtkSession *s, RtkSfdpInfo *out) {
     if (!s->entered) return fail(s, "ISP entry has not been confirmed.");
-    return rtk_sfdp_read(read_sfdp_pair, s, out);
+    s->error[0] = 0;
+    if (rtk_sfdp_read(read_sfdp_pair, s, out)) {
+        if (!s->error[0]) return fail(s, "Invalid or unreadable SFDP table.");
+        return -1;
+    }
+    return 0;
 }
 
 int rtk_read_region(RtkSession *s, uint32_t offset, uint32_t length,

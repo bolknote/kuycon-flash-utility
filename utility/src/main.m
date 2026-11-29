@@ -168,10 +168,11 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
     IOPMAssertionID display_awake = kIOPMNullAssertionID;
     IOPMAssertionID system_awake = kIOPMNullAssertionID;
     FILE *trace = NULL;
+    install_signal_handlers();
     if (report_path && (report_fd = reserve_report(report_path, report_partial)) < 0) {
-        fprintf(stderr, "Could not create report %s: %s\n", report_path.fileSystemRepresentation, strerror(errno)); return 6;
+        fprintf(stderr, "Could not create report %s: %s\n", report_path.fileSystemRepresentation, strerror(errno));
+        return interrupted ? 130 : 6;
     }
-    if (is_dump) fprintf(stderr, "Backup: %s\nReport: %s\n", output.fileSystemRepresentation, report_path.fileSystemRepresentation);
     NSMutableDictionary *report = [@{@"tool_version": @"0.1", @"command": command, @"started_utc": utc_now(),
                                     @"i2c_address_7bit": @74, @"flash_mutation_commands_available": @NO,
                                     @"success": @NO} mutableCopy];
@@ -181,13 +182,18 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                     .now_ms = milliseconds, .sleep_ms = sleep_ms, .cancelled = was_cancelled});
     int exit_code = 3;
     @try {
+        check_interrupted();
+        if (is_dump) print_cli_text(STDERR_FILENO, [NSString stringWithFormat:@"Backup: %@\nReport: %@\n", output, report_path]);
+        check_interrupted();
         if (!load_api()) @throw @"IOAVService API unavailable. This version requires Apple Silicon.";
         NSArray *inventory = displays();
+        check_interrupted();
         if (!inventory) @throw @"Could not enumerate display services.";
         report[@"displays"] = inventory;
-        if ([command isEqualToString:@"list"]) {
+        if (is_list) {
             if (!print_display_list(inventory)) { exit_code = 6; @throw @"Could not write display list to stdout."; }
-            if (!inventory.count) fprintf(stderr, "No external IOAV displays found.\n");
+            if (!inventory.count) print_cli_text(STDERR_FILENO, @"No external IOAV displays found.\n");
+            check_interrupted();
             exit_code = 0;
         } else {
             NSMutableArray *matches = [NSMutableArray new];
@@ -204,7 +210,7 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
             if (![command isEqualToString:@"probe"] && ![target[@"registry_path"] length])
                 @throw @"A stable connector path is required to reconnect after a reset.";
             fprintf(stderr, "Display: %s, service %s\n", [target[@"name"] UTF8String], [target[@"service_id"] UTF8String]);
-            NSString *lock_key = target[@"registry_path"] ?: target[@"edid_sha256"];
+            NSString *lock_key = [target[@"registry_path"] length] ? target[@"registry_path"] : target[@"edid_sha256"];
             NSString *lock_hash = sha_data([lock_key dataUsingEncoding:NSUTF8StringEncoding]);
             lock_fd = acquire_display_lock([lock_hash substringToIndex:16]);
             if (lock_fd < 0) @throw @"Another instance is using this display or the lock is unavailable.";
@@ -236,15 +242,7 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                         kIOPMAssertionLevelOn, CFSTR("G32X ISP diagnostic read"), &system_awake))
                 @throw @"Could not prevent automatic sleep of the Mac and display. ISP was not entered.";
             report[@"idle_sleep_prevented_during_session"] = @YES;
-#ifdef G32X_TESTING
-            if (!test_skip_sigaction) {
-#endif
-            struct sigaction action = {0}; action.sa_handler = stop_signal;
-            sigemptyset(&action.sa_mask);
-            sigaction(SIGINT, &action, NULL); sigaction(SIGTERM, &action, NULL); sigaction(SIGHUP, &action, NULL);
-#ifdef G32X_TESTING
-            }
-#endif
+            if (interrupted) { exit_code = 130; @throw @"Interrupted before ISP entry."; }
             if ([command isEqualToString:@"probe"]) {
                 uint8_t mode;
                 if (rtk_probe(&session, &mode)) @throw [NSString stringWithUTF8String:session.error];
@@ -355,16 +353,21 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                     report[@"dump_verified"] = @(bytewise);
                     printf("%s saved: %s\nSHA-256: %s\n", bytewise ? "Verified backup" : "Fast capture",
                            output.fileSystemRepresentation, first_hash.UTF8String);
-                    exit_code = interrupted ? 130 : 0;
+                    exit_code = 0;
                 }
             }
         }
     } @catch (id reason) {
         NSString *text = [reason isKindOfClass:[NSString class]] ? reason : [reason description];
+        if (is_list && interrupted) text = @"Interrupted.";
         report[@"error"] = text;
-        fprintf(stderr, "Error: %s\n", text.UTF8String);
+        print_cli_text(STDERR_FILENO, [NSString stringWithFormat:@"Error: %@\n", text]);
     } @finally {
         const bool interrupted_before_cleanup = interrupted != 0;
+        if (interrupted_before_cleanup && is_list && !exit_code) {
+            exit_code = 130;
+            report[@"error"] = @"Interrupted.";
+        }
         if (session.entry_attempted && !session.reset_confirmed) {
             fprintf(stderr, "Leaving ISP: restarting the controller…\n");
             if (rtk_finish(&session)) {

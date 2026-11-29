@@ -310,6 +310,14 @@ static int stub_renamex(const char *s, const char *d, unsigned int f) {
     if (fail_renamex_errno) { errno = fail_renamex_errno; return -1; }
     return renamex_np(s, d, f);
 }
+static int interrupt_after_dump_rename(const char *src, const char *dst, unsigned flags) {
+    int rc = renamex_np(src, dst, flags);
+    if (rc == 0) {
+        test_renamex_np_fn = NULL;
+        stop_signal(SIGINT);
+    }
+    return rc;
+}
 static int stub_link(const char *s, const char *d) {
     if (fail_link_errno) { errno = fail_link_errno; return -1; }
     return link(s, d);
@@ -969,6 +977,19 @@ UTEST(main_flow, interrupt_during_bfpt_read_stops_before_array_read) {
     remove_dir(dir);
 }
 
+UTEST(main_flow, interrupt_after_publishing_a_verified_dump_preserves_success) {
+    reset_env();
+    test_renamex_np_fn = interrupt_after_dump_rename;
+    NSString *dir = make_temp_dir(), *out = [dir stringByAppendingPathComponent:@"backup.bin"];
+    UT_ASSERT_EQ_INT(run_main_quiet(@[@"dump", @"--output", out]), 0);
+    NSDictionary *r = read_json([out stringByAppendingString:@".json"]);
+    UT_ASSERT([r[@"success"] boolValue] && [r[@"dump_verified"] boolValue]);
+    UT_ASSERT([r[@"reset_confirmed"] boolValue] && [r[@"interrupted_during_cleanup"] boolValue]);
+    UT_ASSERT_NULL(r[@"error"]);
+    UT_ASSERT([[NSData dataWithContentsOfFile:out] isEqualToData:[NSData dataWithBytes:env.flash length:env.flash_size]]);
+    remove_dir(dir);
+}
+
 UTEST(main_flow, dump_error_and_cancellation_paths) {
     NSString *dir = make_temp_dir();
 
@@ -1099,6 +1120,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     int result;
     if (argc > 1 && strcmp(argv[1], "--cli") == 0) {
         reset_env();
+        test_skip_sigaction = false;
         env_inventory = configure_cli_host(env_inventory);
         result = g32x_main(argc - 1, argv + 1);
     } else {

@@ -86,12 +86,16 @@ int rtk_flash_parse_sfdp(const uint8_t header[16], const uint8_t *bfpt,
             for (size_t i = 0; i < 4; ++i) {
                 uint8_t size_exp = bfpt[28 + 2 * i];
                 uint8_t opcode = bfpt[29 + 2 * i];
-                if (size_exp > 0 && size_exp < 32 && opcode != 0x00 && opcode != 0xff) {
-                    uint32_t sz = UINT32_C(1) << size_exp;
-                    out->erase_types[out->erase_type_count++] = (RtkSfdpEraseType){opcode, sz};
-                    if (opcode == 0x20u) {
-                        if (sz == 4096u) has_4k_20 = true;
-                        else conflict_20 = true;
+                if (size_exp > 0 && opcode != 0x00 && opcode != 0xff) {
+                    if (size_exp < 32) {
+                        uint32_t sz = UINT32_C(1) << size_exp;
+                        out->erase_types[out->erase_type_count++] = (RtkSfdpEraseType){opcode, sz};
+                        if (opcode == 0x20u) {
+                            if (sz == 4096u) has_4k_20 = true;
+                            else conflict_20 = true;
+                        }
+                    } else if (opcode == 0x20u) {
+                        conflict_20 = true;
                     }
                 }
             }
@@ -114,6 +118,7 @@ const char *rtk_sfdp_capacity_error(const RtkSfdpInfo *sf, uint32_t capacity) {
 
 int rtk_sfdp_read(RtkSfdpReadPair read_pair, void *context, RtkSfdpInfo *out) {
     if (!read_pair || !out) return -1;
+    memset(out, 0, sizeof(*out));
     uint8_t sfdp_hdr[16];
     if (read_range(read_pair, context, 0x000000, sfdp_hdr, sizeof(sfdp_hdr))) return -1;
     if (rtk_flash_parse_sfdp(sfdp_hdr, NULL, 0, out)) return -1;

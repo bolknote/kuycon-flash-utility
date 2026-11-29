@@ -68,8 +68,16 @@ static int mock_read(void *context, uint8_t reg, uint8_t *out, size_t length) {
         }
     } else if (reg >= 0x67 && reg <= 0x69) {
         if (length != 1) return -1;
-        out[0] = m->id[reg - 0x67];
-        if (m->id_unstable && m->id_commands == 2 && reg == 0x69) out[0] ^= 1;
+        if (m->regs[0x61] == 0x5a) {
+            static const uint8_t bad_sfdp[16] = {
+                'S','F','D','P',0x00,0x01,0x00,0xff, 0x00,0x00,0x01,0x09, 0xff,0xff,0xff,0xff
+            };
+            uint32_t off = m->cursor + (uint32_t)(reg - 0x68);
+            out[0] = (reg == 0x67) ? 0x00 : (off < sizeof(bad_sfdp) ? bad_sfdp[off] : 0xff);
+        } else {
+            out[0] = m->id[reg - 0x67];
+            if (m->id_unstable && m->id_commands == 2 && reg == 0x69) out[0] ^= 1;
+        }
     } else {
         if (length != 1) return -1;
         out[0] = m->regs[reg];
@@ -101,12 +109,12 @@ static int mock_write(void *context, uint8_t reg, uint8_t value) {
             if (m->reset_error) return -1;
             break;
         case 0x60:
-            if (value != 0x46 && value != 0x47) abort();
+            if (value != 0x46 && value != 0x47 && value != 0x5e && value != 0x5f) abort();
             m->regs[reg] = (uint8_t)(m->id_busy ? value : (value & 0xfe));
             break;
         case 0x61:
-            if (value != 0x9f) abort();
-            ++m->id_commands;
+            if (value != 0x9f && value != 0x5a) abort();
+            if (value == 0x9f) ++m->id_commands;
             m->regs[reg] = value;
             break;
         case 0x64:
@@ -635,6 +643,19 @@ UTEST(api, rejects_null_outputs) {
     UT_ASSERT_EQ_U64(m.reads, 0);
     UT_ASSERT_EQ_INT(rtk_enter(&s), 0);
     UT_ASSERT_EQ_INT(rtk_identify(&s, NULL), -1);
+    /* rtk_sfdp_read clears *out on early failure, and rtk_read_sfdp clears stale s.error. */
+    RtkSfdpInfo sf;
+    memset(&sf, 0xaa, sizeof(sf));
+    m.fail_read_at = m.reads + 1;
+    snprintf(s.error, sizeof(s.error), "stale");
+    UT_ASSERT_EQ_INT(rtk_read_sfdp(&s, &sf), -1);
+    UT_ASSERT(!sf.supported && sf.table_count == 0 && sf.raw_bfpt_len == 0);
+    UT_ASSERT_STR_CONTAINS(s.error, "I2C read failed");
+    m.fail_read_at = 0;
+    /* Invalid SFDP parameter header (overflowing offset) sets s.error cleanly without stale error. */
+    snprintf(s.error, sizeof(s.error), "stale");
+    UT_ASSERT_EQ_INT(rtk_read_sfdp(&s, &sf), -1);
+    UT_ASSERT_STR_CONTAINS(s.error, "Invalid or unreadable SFDP");
     UT_ASSERT_EQ_INT(rtk_finish(&s), 0);
 }
 

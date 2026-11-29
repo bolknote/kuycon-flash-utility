@@ -56,7 +56,7 @@ static NSString *pending_image_path(NSString *edid_hash) {
 
 static NSArray<NSString *> *pending_paths(NSDictionary *display, NSString *connector_hash) {
     NSString *edid = pending_image_path(display[@"edid_sha256"]);
-    if (!display[@"registry_path"]) return @[edid];
+    if (![display[@"registry_path"] length]) return @[edid];
     NSString *port = [@"port-" stringByAppendingString:connector_hash];
     return @[edid, pending_image_path(port)];
 }

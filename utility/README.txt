@@ -54,7 +54,7 @@ The default bytewise pass over 2 MiB uses 2,097,152 individual byte transfers. W
 
 Cancellation and recovery
 
-Ctrl+C, SIGTERM and SIGHUP stop an active read. If the session entered ISP, the tool attempts to leave it. A signal first received during cleanup is recorded as interrupted_during_cleanup and preserves the operation's result. An unconfirmed ISP exit takes precedence with status 7. SIGKILL, power loss and a process crash bypass that cleanup. For a monitor confirmed to be in ISP, run:
+Ctrl+C, SIGTERM and SIGHUP cancel a pending confirmation, an active read, list output or an offline plan. Cancellation returns exit status 130 and records the outcome in the requested JSON report. If the session entered ISP, the tool attempts to leave it. A signal received after dump publication or during cleanup is recorded as interrupted_during_cleanup and preserves the completed operation's result. An unconfirmed ISP exit takes precedence with status 7. SIGKILL, power loss and a process crash bypass that cleanup. For a monitor confirmed to be in ISP, run:
 
   ./g32x-dump recover
 

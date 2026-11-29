@@ -1,4 +1,5 @@
 """Exercise both CLI entry points with a simulated display and transport."""
+from contextlib import contextmanager
 from copy import deepcopy
 import fcntl
 import hashlib
@@ -7,10 +8,14 @@ import os
 import pty
 from pathlib import Path
 import resource
+import select
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
+import time
+import tty
 import unittest
 
 BUILD = Path(__file__).resolve().parents[1] / 'build'
@@ -22,6 +27,66 @@ def run_bin(binary, *args, env=None, cwd=None):
     cmd = [os.fsencode(binary),
            *(a if isinstance(a, bytes) else a.encode() for a in args)]
     return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=10, env=env, cwd=cwd)
+
+
+@contextmanager
+def managed_process(args, **kwargs):
+    with subprocess.Popen(args, **kwargs) as proc:
+        try:
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+
+def respond_at_prompt(proc, respond, timeout=10):
+    deadline = time.monotonic() + timeout
+    seen = bytearray()
+    while b'[y/N]' not in seen:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([proc.stderr], [], [], remaining)[0]:
+            raise AssertionError(f'Timed out waiting for the prompt. Stderr: {bytes(seen)!r}')
+        chunk = os.read(proc.stderr.fileno(), 4096)
+        if not chunk:
+            raise AssertionError(f'Process exited before the prompt. Stderr: {bytes(seen)!r}')
+        seen.extend(chunk)
+    respond()
+    try:
+        out, err = proc.communicate(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(f'Timed out after the prompt. Stderr: {bytes(seen) + (exc.stderr or b"")!r}') from exc
+    return out, bytes(seen) + err
+
+
+def interrupt_blocked_output(args, stream, sig):
+    reader, writer = os.pipe()
+    try:
+        os.set_blocking(writer, False)
+        try:
+            while True:
+                os.write(writer, b'x' * 4096)
+        except BlockingIOError:
+            pass
+        os.set_blocking(writer, True)
+        outputs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        outputs[stream] = writer
+        with managed_process(args, stdin=subprocess.DEVNULL, **outputs) as proc:
+            # This descriptor shares its status flags with the child's stream.
+            # Wait until the CLI is actually trying to write to the full pipe.
+            deadline = time.monotonic() + 10
+            while os.get_blocking(writer):
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise AssertionError(f'Process did not reach the blocked {stream} write')
+                time.sleep(0.01)
+            proc.send_signal(sig)
+            out, err = proc.communicate(timeout=max(0, deadline - time.monotonic()))
+            if not os.get_blocking(writer):
+                raise AssertionError(f'Child left {stream} nonblocking')
+            return subprocess.CompletedProcess(args, proc.returncode, out, err)
+    finally:
+        os.close(reader)
+        os.close(writer)
 
 
 class TestDumpCLI(unittest.TestCase):
@@ -242,23 +307,63 @@ class TestFlashCLI(unittest.TestCase):
             data[12:23] = b'Kuycon G32X'
             data[32:39] = b'RTD2738'
             fw.write_bytes(data)
-            report = root / 'declined.json'
-            master, slave = pty.openpty()
-            try:
-                with subprocess.Popen([TEST_FLASH, '--cli', fw, '--report', report],
-                                      cwd=root, stdin=slave, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE) as proc:
-                    os.write(master, b'n\n')
-                    _, err = proc.communicate(timeout=10)
-                    self.assertEqual(proc.returncode, 130, err)
-                    self.assertIn(b'[y/N]', err)
-            finally:
-                os.close(slave)
-                os.close(master)
-            result = json.loads(report.read_text())
-            self.assertFalse(result['entry_attempted'])
-            self.assertEqual(result['i2c_writes'], 0)
-            self.assertFalse(list(root.glob('G32X-backup-*.bin')))
+            for action in ('no', 'sigint', 'partial', 'eof', 'pending', 'accepted'):
+                with self.subTest(action=action):
+                    report = root / f'{action}.json'
+                    backup = root / f'{action}.bin'
+                    args = [TEST_FLASH, '--cli', fw, '--backup', backup, '--report', report]
+                    env = os.environ.copy()
+                    if action == 'pending':
+                        env['G32X_TEST_FAULT'] = 'interrupt_during_discovery'
+                    if action == 'accepted':
+                        backup.write_bytes(b'existing backup')
+                    master, slave = pty.openpty()
+                    try:
+                        if action == 'partial':
+                            tty.setcbreak(slave)
+                        with managed_process(args, cwd=root, env=env, stdin=slave,
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                            if action == 'pending':
+                                _, err = proc.communicate(timeout=5)  # No input or second signal.
+                            else:
+                                def respond():
+                                    if action == 'partial':
+                                        os.write(master, b'y')
+                                        proc.send_signal(signal.SIGHUP)
+                                    elif action == 'sigint':
+                                        proc.send_signal(signal.SIGINT)
+                                    else:
+                                        os.write(master, {'accepted': b'YeS\n', 'no': b'n\n', 'eof': b'\x04'}[action])
+                                _, err = respond_at_prompt(proc, respond)
+                                self.assertIn(b'[y/N]', err)
+                            expected = 6 if action == 'accepted' else 130
+                            self.assertEqual(proc.returncode, expected, err)
+                            self.assertTrue(os.get_blocking(slave))
+                    finally:
+                        os.close(slave)
+                        os.close(master)
+                    self.assertFalse(Path(str(report) + '.partial').exists())
+                    self.assertFalse(Path(str(backup) + '.partial').exists())
+                    result = json.loads(report.read_text())
+                    self.assertFalse(result['entry_attempted'])
+                    self.assertEqual(result['exit_code'], expected)
+                    self.assertEqual(result['i2c_writes'], 0)
+                    if action == 'accepted':
+                        self.assertIn('Backup file already exists', result['error'])
+                        self.assertEqual(backup.read_bytes(), b'existing backup')
+                    else:
+                        self.assertFalse(backup.exists())
+
+    def test_prompt_timeout_reaps_a_stalled_subprocess(self):
+        for message, stage in [(b'unexpected prompt', 'waiting for'), (b'[y/N]', 'after')]:
+            with self.subTest(stage=stage):
+                child = f'import os, signal; os.write(2, {message!r}); signal.pause()'
+                with self.assertRaisesRegex(AssertionError, f'Timed out {stage}') as error:
+                    with managed_process([sys.executable, '-c', child], stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE) as proc:
+                        respond_at_prompt(proc, lambda: None, timeout=1)
+                self.assertIn(str(message), str(error.exception))
+                self.assertEqual(proc.returncode, -signal.SIGKILL)
 
     def test_offline_plan_on_synthetic_2mib_images(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -380,6 +485,24 @@ class TestSavedSFDP(unittest.TestCase):
         result, report = self.plan(legacy, 'MX25L1605')
         self.assertEqual(result.returncode, 2)
         self.assertIn('conflicts with the saved SFDP', report['error'])
+        # A complete 1-table SFDP with no vendor table conflicts with SFDP Macronix models.
+        one_table = deepcopy(full)
+        one_table['sfdp_header_hex'] = full['sfdp_header_hex'][:12] + '00' + full['sfdp_header_hex'][14:]
+        one_table['sfdp_header_count'] = 1
+        one_table['sfdp_tables'] = [full['sfdp_tables'][0]]
+        result, report = self.plan(one_table, 'MX25V1606F')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('conflicts with the saved SFDP', report['error'])
+        # JSON integers must not pass for booleans, nor booleans for integer counts.
+        for bad_name, bad_manifest, bad_status in [
+            ('sfdp_supported_int', dict(full, sfdp_supported=1), None),
+            ('dump_verified_int', dict(full, dump_verified=1), None),
+            ('status_success_int', full, dict(full, command='status', success=1)),
+            ('header_count_bool', dict(one_table, sfdp_header_count=True), None),
+        ]:
+            with self.subTest(bad_json_type=bad_name):
+                result, report = self.plan(bad_manifest, status=bad_status)
+                self.assertEqual(result.returncode, 2, report)
         # Displays of the same raw bytes may use different hex case or annotations.
         equivalent = deepcopy(full)
         equivalent['sfdp_tables'][1]['data_hex'] = full['sfdp_tables'][1]['data_hex'].upper()
@@ -414,6 +537,50 @@ class TestSavedSFDP(unittest.TestCase):
                 result, report = self.plan(backup, 'MX25L1605D', status)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(report['erase_unit_bytes'], 4096)
+
+    def test_saved_header_count_requires_consistent_sfdp_evidence(self):
+        legacy = {k: v for k, v in self.manifest.items() if not k.startswith('sfdp_')}
+        unsupported = dict(legacy, sfdp_supported=False)
+        cases = [(legacy, 0), (legacy, True), (unsupported, True), (unsupported, False),
+                 (unsupported, 2), (unsupported, -1), (unsupported, '0'), (unsupported, None),
+                 (unsupported, 0.0), (self.manifest, 0), (self.manifest, 2.0)]
+        for base, count in cases:
+            bad = dict(base, sfdp_header_count=count)
+            for source in ('backup', 'status'):
+                with self.subTest(supported=base.get('sfdp_supported'), count=repr(count), source=source):
+                    backup, status = (bad, None) if source == 'backup' else (legacy, bad)
+                    result, report = self.plan(backup, 'MX25L1605', status)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn('Invalid saved SFDP', report['error'])
+                    self.assertNotIn('erase_offsets', report)
+        # A legacy sidecar or an explicitly empty capture can use the marking.
+        for empty in (legacy, unsupported, dict(unsupported, sfdp_header_count=0)):
+            result, report = self.plan(empty, 'MX25L1605', empty)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(report['erase_unit_bytes'], 65536)
+
+    def test_offline_plan_cancels_during_metadata_and_output(self):
+        self.sidecar.unlink()
+        status = self.root / 'status.json'
+        status.write_text(json.dumps(dict(self.manifest, command='status')))
+        for stream in ('stderr', 'stdout'):
+            with self.subTest(stream=stream):
+                report_path = self.root / f'cancel-{stream}.json'
+                args = [TEST_FLASH, '--cli', 'plan', self.image, '--from-dump', self.dump,
+                        '--status-report', status, '--report', report_path]
+                result = interrupt_blocked_output(args, stream, signal.SIGINT)
+                self.assertEqual(result.returncode, 130, result.stderr)
+                report = json.loads(report_path.read_bytes())
+                self.assertEqual(report['exit_code'], 130)
+                self.assertFalse(report['success'])
+                self.assertIn('Interrupted', report['error'])
+                self.assertNotIn('interrupted_during_cleanup', report)
+                self.assertNotIn('offline_plan', report)
+                self.assertFalse(report['entry_attempted'])
+                self.assertEqual(report['i2c_writes'], 0)
+                if stream == 'stderr':
+                    self.assertEqual(result.stdout, b'')
+                    self.assertNotIn('sectors_changed', report)
 
     def test_fast_capture_can_inform_an_offline_plan(self):
         self.dump = self.root / 'fast.bin'
@@ -476,6 +643,46 @@ class TestSavedSFDP(unittest.TestCase):
 
 
 class TestHostFailures(unittest.TestCase):
+    def test_interrupt_after_report_reservation_publishes_cancellation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = root / 'candidate.bin'
+            data = bytearray(0x200000)
+            data[:11] = b'Kuycon G32X'
+            data[32:39] = b'RTD2738'
+            image.write_bytes(data)
+            for binary, args in [(TEST_MAIN, ['dump', '--output']),
+                                 (TEST_FLASH, ['flash', str(image), '--confirm-flash', '--backup'])]:
+                with self.subTest(binary=binary.name):
+                    backup = root / f'{binary.name}.bin'
+                    path = root / f'{binary.name}.json'
+                    result = run_bin(binary, '--cli', *args, str(backup), '--report', str(path),
+                                     env=dict(os.environ, G32X_TEST_FAULT='interrupt_after_reservation'))
+                    self.assertEqual(result.returncode, 130, result.stderr)
+                    report = json.loads(path.read_bytes())
+                    self.assertEqual(report['exit_code'], 130)
+                    self.assertFalse(report['success'])
+                    self.assertIn('Interrupted', report['error'])
+                    self.assertNotIn('displays', report)
+                    self.assertFalse(report['entry_attempted'])
+                    self.assertEqual(report['i2c_reads'], 0)
+                    self.assertFalse(backup.exists())
+                    self.assertEqual(list(root.glob('*.partial')), [])
+
+    def test_list_cancels_while_stdout_stays_full(self):
+        for binary, sig in [(TEST_MAIN, signal.SIGINT), (TEST_FLASH, signal.SIGTERM)]:
+            with self.subTest(binary=binary.name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'list.json'
+                result = interrupt_blocked_output([binary, '--cli', 'list', '--report', path], 'stdout', sig)
+                self.assertEqual(result.returncode, 130, result.stderr)
+                report = json.loads(path.read_bytes())
+                self.assertFalse(report['success'])
+                self.assertEqual(report['exit_code'], 130)
+                self.assertIn('Interrupted', report['error'])
+                self.assertNotIn('interrupted_during_cleanup', report)
+                self.assertFalse(report['entry_attempted'])
+                self.assertFalse(Path(str(path) + '.partial').exists())
+
     def test_enumeration_failure_is_distinct_from_an_empty_list(self):
         for binary in (TEST_MAIN, TEST_FLASH):
             for fault, expected in [('empty_inventory', 0), ('enumeration', 3)]:

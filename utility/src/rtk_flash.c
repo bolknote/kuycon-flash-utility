@@ -378,7 +378,8 @@ RtkMarkingMatch rtk_flash_check_marking(const RtkFlashProfile *marked, const Rtk
         if (!macronix_table_matches(marked, table)) return RTK_MARKING_CONFLICT;
         found_vendor = true;
     }
-    return found_vendor && sf->table_count == sf->header_count ? RTK_MARKING_MATCH : RTK_MARKING_INCOMPLETE;
+    if (sf->table_count < sf->header_count) return RTK_MARKING_INCOMPLETE;
+    return found_vendor ? RTK_MARKING_MATCH : RTK_MARKING_CONFLICT;
 }
 
 bool rtk_flash_marking_fits(const RtkFlashProfile *marked, const RtkSfdpInfo *sf, uint32_t capacity) {
@@ -533,6 +534,7 @@ int rtk_flash_read_probe_info(RtkFlashSession *s, RtkFlashProbeInfo *out) {
         out->has_scur = true;
     }
 
+    s->error[0] = 0;
     if (rtk_sfdp_read(read_sfdp_pair, s, &out->sfdp)) {
         if (!s->error[0]) return fail(s, "Invalid or unreadable SFDP table.");
         return -1;

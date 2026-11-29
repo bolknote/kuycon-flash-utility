@@ -876,6 +876,15 @@ UTEST(flash_probe, sfdp_rems_res_and_scur_decoding) {
     UT_ASSERT_EQ_U64(info.raw_bfpt_len, 0u);
     UT_ASSERT(!info.erase_4k_20_confirmed);
 
+    /* Erase slot with opcode 0x20 and size_exp >= 32 conflicts with uniform 4 KiB 0x20. */
+    uint8_t bad_exp_hdr[16] = {'S','F','D','P',0x00,0x01,0x00,0xff, 0x00,0x00,0x01,0x09, 0x30,0x00,0x00,0xff};
+    uint8_t bad_exp_bfpt[36];
+    memcpy(bad_exp_bfpt, big_bfpt, sizeof(bad_exp_bfpt));
+    bad_exp_bfpt[28] = 0x0c; bad_exp_bfpt[29] = 0x20;
+    bad_exp_bfpt[30] = 0x20; bad_exp_bfpt[31] = 0x20; /* size_exp = 32, opcode = 0x20 */
+    UT_ASSERT_EQ_INT(rtk_flash_parse_sfdp(bad_exp_hdr, bad_exp_bfpt, sizeof(bad_exp_bfpt), &info), 0);
+    UT_ASSERT(!info.erase_4k_20_confirmed);
+
     /* 5. WRSR WIP polling waits cleanly for non-volatile SR write cycle, and SFDP-capable Macronix markings cross-check vendor table. */
     nor_init(&m, 0x200000, mx, 0xbc, 0, 0);
     m.status_write_ms = 50;
@@ -897,18 +906,34 @@ UTEST(flash_probe, sfdp_rems_res_and_scur_decoding) {
     /* WPSEL=1 (individual lock bit) rejected on all Macronix SFDP profiles. */
     probe.sfdp.tables[1].raw_data[8] |= 0x01;
     UT_ASSERT(!rtk_flash_marking_fits(rtk_flash_profile("MX25V16066"), &probe.sfdp, 0x200000u));
-    /* A BFPT can establish geometry without establishing a live write profile. */
+    /* Complete 2-table SFDP without a Macronix 0xC2 table is a conflict, not incomplete. */
+    probe.sfdp.tables[1].id_lsb = 0x84;
+    UT_ASSERT_EQ_INT(rtk_flash_check_marking(rtk_flash_profile("MX25L1606E"), &probe.sfdp, 0x200000u),
+                     RTK_MARKING_CONFLICT);
+    /* A partial BFPT capture is incomplete; a complete 1-table SFDP with no vendor table conflicts. */
     probe.sfdp.table_count = 1;
     const RtkFlashProfile *marked = rtk_flash_profile("MX25L1606E");
     for (uint16_t headers = 1; headers <= 2; ++headers) {
         probe.sfdp.header_count = headers;
         UT_ASSERT_EQ_U64(rtk_sfdp_uniform_erase20(&probe.sfdp, 0x200000u), 4096);
-        UT_ASSERT_EQ_INT(rtk_flash_check_marking(marked, &probe.sfdp, 0x200000u), RTK_MARKING_INCOMPLETE);
+        UT_ASSERT_EQ_INT(rtk_flash_check_marking(marked, &probe.sfdp, 0x200000u),
+                         headers == 1 ? RTK_MARKING_CONFLICT : RTK_MARKING_INCOMPLETE);
         UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, marked), -1);
         UT_ASSERT(!s.chip.profile);
         UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, NULL), 0);
         UT_ASSERT(!s.chip.profile);
     }
+
+    /* Stale session error must not mask an invalid SFDP table header error. */
+    uint8_t saved_off[3];
+    memcpy(saved_off, m.sfdp + 12, 3);
+    m.sfdp[12] = 0xff; m.sfdp[13] = 0xff; m.sfdp[14] = 0xff; /* offset + dwords*4 overflows 24-bit space */
+    snprintf(s.error, sizeof(s.error), "stale previous error");
+    RtkFlashProbeInfo bad_probe;
+    memset(&bad_probe, 0xaa, sizeof(bad_probe));
+    UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &bad_probe), -1);
+    UT_ASSERT_STR_CONTAINS(s.error, "Invalid or unreadable SFDP");
+    memcpy(m.sfdp + 12, saved_off, 3);
 
     UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &probe), 0);
     UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, rtk_flash_profile("MX25L1606E")), 0);
