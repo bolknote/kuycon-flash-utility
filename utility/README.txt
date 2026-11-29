@@ -31,23 +31,26 @@ dump reads the JEDEC ID three times. Recognized families are Winbond EF40xx, Mac
 
 Before reading the array, the tool checks the capacity from the JEDEC ID against the SFDP basic parameter table when available. A conflicting, invalid or unrepresentable density stops the backup. Older chips with no SFDP can still be backed up using a recognized JEDEC ID.
 
-The first 256 bytes provide a quick single-byte and block read check. Across the full array, the tool reads each byte once individually and once in a block. The verification pass also restarts the FIFO at different addresses. The tool compares the second pass against the file and checks both SHA-256 digests and the G32X and RTD2738 firmware markers. The backup_read_chunks report field lists the two transfer sizes. With --chunk 1 the reference pass uses two-byte transfers.
+The reader checks the first 256 bytes with single-byte and block reads. By default it then reads the entire array once in blocks and once byte by byte. With --chunk 1 the bytewise pass comes first and the reference pass uses two-byte transfers. The reference pass restarts the FIFO at shifted addresses and compares every byte with the first pass saved on disk. Both hashes and the G32X and RTD2738 firmware markers are checked before publication.
+
+For a faster diagnostic capture, use --fast. With the default chunk size the two full passes use 128-byte and 64-byte blocks. A FIFO fault affecting both block sizes can survive this comparison. A successful capture then records two_full_reads_identical=true, dump_verified=false and backup_verification_method=two_block_sizes. With chunk sizes 1 through 3, --fast still uses a full bytewise pass and the usual bytewise_and_block verification. backup_read_chunks records both transfer sizes.
 
   G32X-backup.bin       Verified main flash address space, including settings and calibration
   G32X-backup.bin.json  Chip ID, capacity, hashes, verification, SFDP tables when readable, and ISP exit status
 
 Output files use mode 0600. Existing files are never overwritten. Until verification succeeds, the backup uses the .partial suffix. On cancellation, failure or missing markers, the tool keeps every byte it wrote and removes an empty .partial file. The JSON report records the reason when it can be written. The image excludes separate OTP areas and status registers.
 
-Choose distinct names for the dump, report, their .partial files and the trace. Both tools reserve REPORT.partial at startup, sync the finished JSON, and publish it exclusively under the final name. A forced termination can leave REPORT.partial. Use a fresh report name on retry. Publication requires an exclusive rename or a hard link on the destination volume.
+Choose distinct names for the dump, report, their .partial files and the trace. Both tools reserve REPORT.partial at startup. At completion they sync recovery diagnostics there, then publish the final JSON from a separate synced file using an exclusive rename or hard link. If publication fails after the diagnostics were synced, stderr gives the path to REPORT.partial. Its operation_exit_code records the operation result before publication. Its exit_code matches the process exit status and success is false. A force-kill can leave an empty or incomplete .partial, or a temporary file in the report directory. Use the final report when present and a fresh report name on retry.
 
 Options
 
   --chunk 128          Block size in bytes, 1–256 (default 128)
+  --fast               Use two full block reads for a quicker diagnostic capture
   --delay-us 200       Delay before each I2C transaction, 0–100000 microseconds
   --trace trace.jsonl  Optional transaction log with the first 16 packet bytes
   --report file.json   Override the JSON report path
 
-One pass over 2 MiB now uses 2,097,152 individual byte transfers. Wall-clock time depends on the transport and --delay-us. A FIFO failure stops the read because the pointer may already have advanced. A new session can use a fresh filename.
+The default bytewise pass over 2 MiB uses 2,097,152 individual byte transfers. Wall-clock time depends on the transport and --delay-us. A FIFO failure stops the read because the pointer may already have advanced. A new session can use a fresh filename.
 
 Cancellation and recovery
 
@@ -99,13 +102,17 @@ Plan from existing files without opening a display connection.
 
 The planner checks the hash and capacity in the adjacent backup report, then decodes that report's SFDP to calculate exact erase offsets. An optional --status-report supplies a cross-check. The planner compares EDID, JEDEC ID, recorded connector paths when available, and overlapping SFDP bytes. A conflict stops the plan. Two monitors can share an EDID and JEDEC ID, and a different monitor can occupy the same connector. If the backup lacks its own geometry, the planner gives 4 KiB and 64 KiB estimates unless an independently known chip marking supplies the size.
 
+A legacy backup report containing just the basic parameter table can establish the erase size for planning. Selecting a live SFDP-capable Macronix write profile requires the matching vendor table as well. Each supplied report is checked independently for contradictory SFDP data. status_metadata_consistent replaces status_identity_matched and records whether the available backup and status metadata agreed. An offline plan from a completed fast capture reports source_dump_verified=false and may inherit a block-read error from that capture.
+
 The default plan preserves settings bank 1A. sectors_changed counts differing logical 4 KiB sectors after preservation. When the physical geometry is known, erase_offsets lists byte offsets, erase_unit_bytes gives the size of each unit and erase_bytes_planned is the total for the forward write. Use --overwrite-settings to include bank 1A.
 
-Before changing the array, the writer compares two full live reads, checks G32X firmware markers, reads back the published backup and reconfirms the chip profile. It updates whole changed erase units, verifies the full merged image and restores the saved protection settings. The supported Winbond and GigaDevice profiles use volatile status writes for the temporary unlock. After an interruption, the writer waits for the flash to finish its current operation before restoring protection or checking chip identity for rollback. If protection cannot be verified, it keeps the controller in ISP.
+The writer always compares full bytewise and block reads, checks G32X firmware markers and reads back the published backup before it can accept an unchanged image. When an update is needed it reconfirms the chip profile, updates whole changed erase units, verifies the full merged image and restores the saved protection settings. The supported Winbond and GigaDevice profiles use volatile status writes for the temporary unlock. After an interruption, the writer waits for the flash to finish its current operation before restoring protection or checking chip identity for rollback. If protection cannot be verified, it keeps the controller in ISP.
 
 On cancellation or a write/verification error, the writer restores potentially touched erase units from the backup. If readback disagrees for one unit, it records the failed unit, checks ISP mode, idle state and chip identity, restores any individual lock, and continues with the other touched units. A transport error, a timeout, a failed lock restoration or a changed identity stops further array operations. A successful rollback requires a full-image comparison. A controller restart requires a verified image and verified protection.
 
 After an unverified rollback, keep the device powered and retain the backup and JSON report for service recovery. The report includes the count and first offset of local rollback mismatches and lists any retained recovery guards. Both utilities store their device locks and recovery guards in /private/tmp regardless of TMPDIR. Before allowing a reset, they check the guards for both the connector and the monitor's EDID.
+
+The empty lock files are readable across login accounts so both utilities can take the same exclusive lock. A local user with access to the shared directory can deliberately hold a lock or create a guard that prevents a session from starting.
 
 Chip geometry references
 

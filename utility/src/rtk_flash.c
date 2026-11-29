@@ -37,11 +37,21 @@ static int read_reg_nocancel(RtkFlashSession *s, uint8_t reg, uint8_t *value) {
     return 0;
 }
 
+/* FF60 selects the status-write prefix register and payload length.
+ * Modes 0x68/0x70 use WREN in FF62. Modes 0x88/0x90 use EWSR in FF63.
+ * Bit 0 starts the prepared transaction. */
+static uint8_t status_write_control(const RtkFlashChip *chip) {
+    if (chip->ewsr_opcode == 0x50) return chip->has_sr2 ? 0x90 : 0x88;
+    return chip->has_sr2 ? 0x70 : 0x68;
+}
+
 /* Central fail-closed policy gate for all single-byte register writes.
  * Chip erase opcodes (0xC7, 0x60) are unconditionally rejected. */
 static int write_checked(RtkFlashSession *s, uint8_t reg, uint8_t value) {
     if (check_cancel(s)) return -1;
     bool allowed = false;
+    bool status_control = reg == 0x60 && s->chip.profile &&
+                          (value & 0xfeu) == status_write_control(&s->chip);
 
     if (reg == 0x6f && value == 0x81 && s->entry_attempted && !s->entered)
         allowed = true;
@@ -56,9 +66,7 @@ static int write_checked(RtkFlashSession *s, uint8_t reg, uint8_t value) {
                     value == 0x5e || value == 0x5f)
                     allowed = true;
                 else if (s->write_enabled &&
-                         (value == 0x68 || value == 0x69 ||
-                          value == 0x70 || value == 0x71 ||
-                          value == 0x78 || value == 0x79 || value == 0x5a || value == 0x5b ||
+                         (status_control || value == 0x78 || value == 0x79 || value == 0x5a || value == 0x5b ||
                           value == 0x20 || value == 0x21 ||
                           value == 0xb8 || value == 0xb9))
                     allowed = true;
@@ -117,8 +125,7 @@ static int write_checked(RtkFlashSession *s, uint8_t reg, uint8_t value) {
         switch (reg) {
             case 0x60:
                 allowed = value == 0x46 || value == 0x47 || value == 0x42 || value == 0x43 ||
-                          value == 0x68 || value == 0x69 ||
-                          value == 0x70 || value == 0x71 ||
+                          status_control ||
                           value == 0x20 || value == 0x21 || value == 0x78 || value == 0x79 ||
                           value == 0x5a || value == 0x5b;
                 break;
@@ -224,24 +231,13 @@ static int wait_for_flash_idle(RtkFlashSession *s) {
     return spi_wait_flash_ready(s, 10000);
 }
 
-static int spi_write_sr1(RtkFlashSession *s, uint8_t opcode, uint8_t val) {
+static int write_protection_status(RtkFlashSession *s, uint8_t sr1, uint8_t sr2) {
     if (set_wp_gate(s, 1)) return -1;
+    uint8_t ctrl = status_write_control(&s->chip);
     int rc = 0;
-    if (write_checked(s, 0x60, 0x68) || write_checked(s, 0x61, opcode) ||
-        write_checked(s, 0x64, val) || write_checked(s, 0x60, 0x69) ||
-        wait_bits(s, 0x60, 0x01, 0x00, 3000) || write_checked(s, 0x61, 0xff))
-        rc = -1;
-    int wp_rc = set_wp_gate(s, 0);
-    if (rc || wp_rc) return -1;
-    return spi_wait_flash_ready(s, 1000);
-}
-
-static int spi_write_sr1_sr2(RtkFlashSession *s, uint8_t sr1, uint8_t sr2) {
-    if (set_wp_gate(s, 1)) return -1;
-    int rc = 0;
-    if (write_checked(s, 0x60, 0x70) || write_checked(s, 0x61, 0x01) ||
-        write_checked(s, 0x64, sr1) || write_checked(s, 0x65, sr2) ||
-        write_checked(s, 0x60, 0x71) || wait_bits(s, 0x60, 0x01, 0x00, 3000) ||
+    if (write_checked(s, 0x60, ctrl) || write_checked(s, 0x61, 0x01) ||
+        write_checked(s, 0x64, sr1) || (s->chip.has_sr2 && write_checked(s, 0x65, sr2)) ||
+        write_checked(s, 0x60, (uint8_t)(ctrl | 0x01)) || wait_bits(s, 0x60, 0x01, 0x00, 3000) ||
         write_checked(s, 0x61, 0xff))
         rc = -1;
     int wp_rc = set_wp_gate(s, 0);
@@ -265,6 +261,7 @@ void rtk_flash_allow_writes(RtkFlashSession *s, bool allow) {
 }
 
 int rtk_flash_probe(RtkFlashSession *s, uint8_t *mode) {
+    if (!mode) return fail(s, "Invalid probe output pointer.");
     uint8_t a, b, c;
     if (read_reg(s, 0x6f, &a) || read_reg(s, 0x6f, &b) || read_reg(s, 0x6f, &c))
         return -1;
@@ -356,34 +353,36 @@ static bool macronix_table_matches(const RtkFlashProfile *marked, const RtkSfdpT
     return false;
 }
 
-/* Cross-check an operator-supplied chip marking against live or saved SFDP.
- * Pre-SFDP Macronix parts (MX25L1605/D) reject SFDP responses; SFDP-capable
- * Macronix parts (MX25L1606E, MX25V16066, MX25V1606F) require uniform 4 KiB
- * erase (0x20), WREN (0x06) SR protocol, and matching Macronix vendor table
- * flags when the 0xC2 table is present. */
-bool rtk_flash_marking_fits(const RtkFlashProfile *marked, const RtkSfdpInfo *sf, uint32_t capacity) {
-    if (!marked || !sf) return false;
+/* A saved BFPT can establish the erase size even when the report predates
+ * vendor-table capture. A live Macronix write additionally needs that table. */
+RtkMarkingMatch rtk_flash_check_marking(const RtkFlashProfile *marked, const RtkSfdpInfo *sf,
+                                        uint32_t capacity) {
+    if (!marked || !sf) return RTK_MARKING_CONFLICT;
     if (!sf->supported) {
-        if (marked->sfdp_mode == RTK_SFDP_REQUIRED) return false;
-        uint8_t blank = sf->raw_header[0];
-        if (blank != 0xff && blank != 0x00) return false;
-        for (size_t i = 1; i < sizeof(sf->raw_header); ++i)
-            if (sf->raw_header[i] != blank) return false;
-        return true;
+        if (marked->sfdp_mode == RTK_SFDP_REQUIRED || !rtk_sfdp_header_is_blank(sf->raw_header))
+            return RTK_MARKING_CONFLICT;
+        return RTK_MARKING_MATCH;
     }
-    if (marked->sfdp_mode == RTK_SFDP_ABSENT) return false;
-    if (rtk_sfdp_uniform_erase20(sf, capacity) != marked->erase_size) return false;
-    if (marked->jedec[0] == 0xc2) {
-        /* BFPT DW1 bits 4:3 must indicate non-volatile SR with WREN (0x06). */
-        if (sf->raw_bfpt_len < 4 || (sf->raw_bfpt[0] & 0x18u) != 0) return false;
-        if (sf->header_count > RTK_SFDP_MAX_TABLES || sf->table_count > RTK_SFDP_MAX_TABLES) return false;
-        for (size_t i = 1; i < sf->table_count; ++i) {
-            const RtkSfdpTable *table = &sf->tables[i];
-            if (table->id_msb == 0xff && table->id_lsb == 0xc2 && !macronix_table_matches(marked, table))
-                return false;
-        }
+    if (marked->sfdp_mode == RTK_SFDP_ABSENT || rtk_sfdp_uniform_erase20(sf, capacity) != marked->erase_size)
+        return RTK_MARKING_CONFLICT;
+    if (marked->jedec[0] != 0xc2) return RTK_MARKING_MATCH;
+
+    /* DW1 bits 4:3 specify the nonvolatile status register and WREN. */
+    if (sf->raw_bfpt_len < 4 || (sf->raw_bfpt[0] & 0x18u) || !sf->table_count ||
+        sf->table_count > RTK_SFDP_MAX_TABLES || sf->table_count > sf->header_count)
+        return RTK_MARKING_CONFLICT;
+    bool found_vendor = false;
+    for (size_t i = 1; i < sf->table_count; ++i) {
+        const RtkSfdpTable *table = &sf->tables[i];
+        if (table->id_msb != 0xff || table->id_lsb != 0xc2) continue;
+        if (!macronix_table_matches(marked, table)) return RTK_MARKING_CONFLICT;
+        found_vendor = true;
     }
-    return true;
+    return found_vendor && sf->table_count == sf->header_count ? RTK_MARKING_MATCH : RTK_MARKING_INCOMPLETE;
+}
+
+bool rtk_flash_marking_fits(const RtkFlashProfile *marked, const RtkSfdpInfo *sf, uint32_t capacity) {
+    return rtk_flash_check_marking(marked, sf, capacity) == RTK_MARKING_MATCH;
 }
 
 /* The G32X capture and Macronix PM2728 / PM2936 agree on the operations
@@ -469,6 +468,7 @@ int rtk_flash_read_status(RtkFlashSession *s, RtkFlashStatus *st) {
     if (!s->entered) return fail(s, "ISP entry has not been confirmed.");
     if (s->chip.kind == RTK_CHIP_UNKNOWN)
         return fail(s, "Flash chip must be identified before reading status.");
+    if (!st) return fail(s, "Invalid status output pointer.");
     memset(st, 0, sizeof(*st));
     if (spi_read_sr(s, 0x05, &st->sr1)) return -1;
     if (st->sr1 == 0xff || (st->sr1 & 1)) return fail(s, "Invalid or busy flash status.");
@@ -573,10 +573,6 @@ int rtk_flash_read_region(RtkFlashSession *s, uint32_t offset, uint32_t length,
         done += count;
     }
     return 0;
-}
-
-static int write_protection_status(RtkFlashSession *s, uint8_t sr1, uint8_t sr2) {
-    return s->chip.has_sr2 ? spi_write_sr1_sr2(s, sr1, sr2) : spi_write_sr1(s, 0x01, sr1);
 }
 
 static bool protection_matches(const RtkFlashSession *s, RtkFlashStatus st, uint8_t sr1, uint8_t sr2) {

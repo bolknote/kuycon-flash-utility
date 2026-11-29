@@ -21,6 +21,7 @@ typedef struct {
     unsigned reads, writes, erases, programs, resets, unlock_attempts, sfdp_scans;
     bool change_sfdp_after_backup;
     uint32_t block_fault_offset;
+    uint32_t block_fault_len;
     bool load_api_ok, open_display_ok, invalidate_on_reset, reset_stuck;
     bool cancel_on_erase, stuck_fifo, corrupt_programmed_reads;
     uint64_t valid_token;
@@ -94,7 +95,8 @@ static IOReturn f_av_read(CFTypeRef svc, uint32_t addr, uint32_t reg, void *buf,
             else {
                 uint32_t offset = fenv.cursor % fenv.capacity;
                 out[i] = fenv.mem[offset];
-                if (fenv.block_fault_offset && offset == fenv.block_fault_offset && len > 1) out[i] ^= 1;
+                if (fenv.block_fault_offset && offset == fenv.block_fault_offset &&
+                    len > 1 && (!fenv.block_fault_len || len == fenv.block_fault_len)) out[i] ^= 1;
                 if (fenv.corrupt_programmed_reads && fenv.programs && offset == 0x5005) out[i] ^= 1;
             }
             fenv.cursor = (fenv.cursor + 1u) & 0xffffffu;
@@ -529,9 +531,10 @@ UTEST(flash_backup, implausible_reads_never_publish_or_erase) {
 }
 
 UTEST(flash_backup, deterministic_block_fault_cannot_become_a_rollback_source) {
-    for (NSString *chunk in @[@"1", @"3", @"128", @"256"]) {
+    for (NSString *chunk in @[@"1", @"3", @"64", @"128", @"256"]) {
         reset_fenv();
         fenv.block_fault_offset = chunk.intValue <= 3 ? fenv.capacity - 1 : 0x12005;
+        fenv.block_fault_len = chunk.intValue <= 3 ? 2u : (uint32_t)chunk.intValue;
         NSString *dir = mk_tmp(), *bak = [dir stringByAppendingPathComponent:@"backup.bin"];
         NSString *fw = write_fw_file(dir, @"fw.bin", fenv.mem, fenv.capacity, true, true);
         UT_ASSERT_EQ_INT(run_flash_quiet(@[fw, @"--backup", bak, @"--confirm-flash", @"--read-chunk", chunk,
@@ -542,6 +545,26 @@ UTEST(flash_backup, deterministic_block_fault_cannot_become_a_rollback_source) {
         UT_ASSERT(!fenv.unlock_attempts && !fenv.erases && !fenv.programs);
         rm_dir(dir);
     }
+}
+
+UTEST(flash_backup, common_block_fault_cannot_make_a_candidate_appear_installed) {
+    reset_fenv();
+    fenv.block_fault_offset = 0x12005;
+    NSString *dir = mk_tmp(), *bak = [dir stringByAppendingPathComponent:@"backup.bin"];
+    NSString *fw = [dir stringByAppendingPathComponent:@"candidate.bin"];
+    NSMutableData *candidate = [NSMutableData dataWithBytes:fenv.mem length:fenv.capacity];
+    ((uint8_t *)candidate.mutableBytes)[fenv.block_fault_offset] ^= 1;
+    UT_ASSERT([candidate writeToFile:fw atomically:NO]);
+    UT_ASSERT_EQ_INT(run_flash_quiet(@[fw, @"--backup", bak, @"--confirm-flash", @"--chip-model", @"MX25L1605D"]), 5);
+    NSDictionary *r = load_json([bak stringByAppendingString:@".flash.json"]);
+    UT_ASSERT_STR_CONTAINS([r[@"error"] UTF8String], "pre-flash reads");
+    UT_ASSERT([r[@"backup_verification_method"] isEqual:@"bytewise_and_block"]);
+    UT_ASSERT([r[@"backup_read_chunks"] isEqual:(@[@128, @1])]);
+    UT_ASSERT(![r[@"backup_verified"] boolValue] && ![r[@"final_verify_matched"] boolValue]);
+    UT_ASSERT(![r[@"rollback_attempted"] boolValue] && !r[@"recovery_guards"]);
+    UT_ASSERT(![NSFileManager.defaultManager fileExistsAtPath:bak]);
+    UT_ASSERT(!fenv.unlock_attempts && !fenv.erases && !fenv.programs);
+    rm_dir(dir);
 }
 
 UTEST(flash_backup, conflicting_or_invalid_density_blocks_even_an_identical_image) {
@@ -585,6 +608,27 @@ UTEST(flash_flow, persistent_readback_failure_holds_isp_and_blocks_later_recover
     UT_ASSERT_EQ_U64(fenv.writes, writes);
     UT_ASSERT_EQ_U64(fenv.resets, 0);
     for (NSString *path in guards) UT_ASSERT_EQ_INT(unlink(path.fileSystemRepresentation), 0);
+    rm_dir(dir);
+}
+
+UTEST(flash_flow, failed_report_publication_preserves_rollback_diagnostics) {
+    reset_fenv();
+    NSString *dir = mk_tmp(), *bak = [dir stringByAppendingPathComponent:@"backup.bin"];
+    NSString *fw = write_fw_file(dir, @"candidate.bin", fenv.mem, fenv.capacity, true, true);
+    NSString *report = [bak stringByAppendingString:@".flash.json"];
+    fenv.corrupt_programmed_reads = true;
+    test_report_fsync_fn = fail_second_report_sync;
+    int rc = run_flash_quiet(@[fw, @"--backup", bak, @"--chip-model", @"MX25L1605D", @"--confirm-flash"]);
+    test_report_fsync_fn = NULL;
+    UT_ASSERT_EQ_INT(rc, 7);
+    UT_ASSERT(![NSFileManager.defaultManager fileExistsAtPath:report]);
+    NSDictionary *r = load_json([report stringByAppendingString:@".partial"]);
+    UT_ASSERT([r[@"operation_exit_code"] isEqual:@7] && [r[@"exit_code"] isEqual:@7] && [r[@"success"] isEqual:@NO]);
+    UT_ASSERT(r[@"report_error"] && r[@"cleanup_error"] && [r[@"image_unverified"] boolValue]);
+    UT_ASSERT([r[@"backup_sha256"] isEqual:sha_data([NSData dataWithContentsOfFile:bak])]);
+    NSArray *guards = r[@"recovery_guards"];
+    UT_ASSERT_EQ_U64(guards.count, 2);
+    for (NSString *guard in guards) UT_ASSERT_EQ_INT(unlink(guard.fileSystemRepresentation), 0);
     rm_dir(dir);
 }
 

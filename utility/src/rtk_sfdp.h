@@ -50,6 +50,7 @@ typedef struct {
 typedef int (*RtkSfdpReadPair)(void *, uint32_t address, uint8_t pair[2]);
 
 int rtk_sfdp_read(RtkSfdpReadPair, void *context, RtkSfdpInfo *out);
+bool rtk_sfdp_header_is_blank(const uint8_t header[16]);
 bool rtk_sfdp_parse_table_header(const uint8_t header[8], RtkSfdpTable *out);
 int rtk_flash_parse_sfdp(const uint8_t header[16], const uint8_t *bfpt,
                          size_t length, RtkSfdpInfo *out);

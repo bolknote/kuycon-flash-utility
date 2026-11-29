@@ -13,6 +13,13 @@ static int read_range(RtkSfdpReadPair read_pair, void *context, uint32_t address
     return 0;
 }
 
+bool rtk_sfdp_header_is_blank(const uint8_t header[16]) {
+    if (!header || (header[0] != 0 && header[0] != 0xff)) return false;
+    for (size_t i = 1; i < 16; ++i)
+        if (header[i] != header[0]) return false;
+    return true;
+}
+
 bool rtk_sfdp_parse_table_header(const uint8_t ph[8], RtkSfdpTable *t) {
     if (!ph || !t) return false;
     memset(t, 0, sizeof(*t));

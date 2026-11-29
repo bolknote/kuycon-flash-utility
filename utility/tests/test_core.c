@@ -628,4 +628,22 @@ UTEST(recover, explicit_recovery_behaviour_and_no_double_reset) {
     UT_ASSERT_EQ_U64(m.resets, 1);
 }
 
+UTEST(api, rejects_null_outputs) {
+    Mock m; RtkSession s;
+    setup(&m, &s);
+    UT_ASSERT_EQ_INT(rtk_probe(&s, NULL), -1);
+    UT_ASSERT_EQ_U64(m.reads, 0);
+    UT_ASSERT_EQ_INT(rtk_enter(&s), 0);
+    UT_ASSERT_EQ_INT(rtk_identify(&s, NULL), -1);
+    UT_ASSERT_EQ_INT(rtk_finish(&s), 0);
+}
+
+UTEST(backup, verification_modes_select_independent_or_fast_reads) {
+    for (size_t primary = 1; primary <= 256; ++primary)
+        UT_ASSERT_EQ_U64(backup_reference_chunk(primary), primary == 1 ? 2 : 1);
+    const size_t fast[][2] = {{1, 2}, {2, 1}, {3, 1}, {4, 3}, {32, 31}, {64, 48}, {128, 64}, {256, 64}};
+    for (size_t i = 0; i < sizeof(fast) / sizeof(fast[0]); ++i)
+        UT_ASSERT_EQ_U64(fast_dump_reference_chunk(fast[i][0]), fast[i][1]);
+}
+
 UTEST_MAIN()

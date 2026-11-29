@@ -199,14 +199,18 @@ static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
                     m->regs[0x67] = m->sr3;
                 } else if (op == 0x01) {
                     if (m->wp_gate == 1 && !m->force_wp_stuck) {
-                        uint8_t enable = m->regs[0x63];
+                        uint8_t mode = (uint8_t)(val & 0xfe);
+                        bool use_ewsr = (mode == 0x88 || mode == 0x90);
+                        bool two_byte = (mode == 0x70 || mode == 0x90);
+                        if (!use_ewsr && mode != 0x68 && mode != 0x70) return -1;
+                        uint8_t enable = use_ewsr ? m->regs[0x63] : m->regs[0x62];
                         if (enable != 0x06 && (enable != 0x50 || m->id[0] == 0xc2))
                             return -1;
                         m->sr1 = m->regs[0x64];
-                        if ((val & 0xfe) == 0x70) m->sr2 = m->regs[0x65];
+                        if (two_byte) m->sr2 = m->regs[0x65];
                         if (enable == 0x06) {
                             m->nv_sr1 = m->sr1;
-                            if ((val & 0xfe) == 0x70) m->nv_sr2 = m->sr2;
+                            if (two_byte) m->nv_sr2 = m->sr2;
                             m->flash_busy_until = m->time + m->status_write_ms;
                         }
                     }
@@ -312,6 +316,8 @@ UTEST(flash_policy, rejects_chip_erase_and_unenabled_writes) {
     UT_ASSERT_EQ_INT(write_checked(&s, 0x61, 0x60), -1);
     UT_ASSERT_EQ_INT(write_checked(&s, 0x60, 0x60), -1);
     UT_ASSERT_EQ_INT(write_checked(&s, 0x60, 0x61), -1);
+    UT_ASSERT_EQ_INT(write_checked(&s, 0x60, 0x90), -1);
+    UT_ASSERT_EQ_INT(write_checked(&s, 0x60, 0x91), -1);
     UT_ASSERT_EQ_INT(write_checked(&s, 0x63, 0x50), -1);
     UT_ASSERT_EQ_INT(write_fifo_checked(&s, dummy, 16), -1); /* not unlocked yet */
 
@@ -764,9 +770,11 @@ UTEST(flash_probe, sfdp_rems_res_and_scur_decoding) {
     rtk_flash_init(&s, nor_io(&m));
 
     UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &probe), -1); /* not entered */
+    UT_ASSERT_EQ_INT(rtk_flash_probe(&s, NULL), -1); /* NULL output */
     UT_ASSERT_EQ_INT(rtk_flash_enter(&s), 0);
     UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &probe), -1); /* not identified */
     UT_ASSERT_EQ_INT(rtk_flash_identify(&s, NULL), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_read_status(&s, NULL), -1); /* NULL output */
     UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, NULL), -1); /* NULL output */
 
     UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &probe), 0);
@@ -889,6 +897,18 @@ UTEST(flash_probe, sfdp_rems_res_and_scur_decoding) {
     /* WPSEL=1 (individual lock bit) rejected on all Macronix SFDP profiles. */
     probe.sfdp.tables[1].raw_data[8] |= 0x01;
     UT_ASSERT(!rtk_flash_marking_fits(rtk_flash_profile("MX25V16066"), &probe.sfdp, 0x200000u));
+    /* A BFPT can establish geometry without establishing a live write profile. */
+    probe.sfdp.table_count = 1;
+    const RtkFlashProfile *marked = rtk_flash_profile("MX25L1606E");
+    for (uint16_t headers = 1; headers <= 2; ++headers) {
+        probe.sfdp.header_count = headers;
+        UT_ASSERT_EQ_U64(rtk_sfdp_uniform_erase20(&probe.sfdp, 0x200000u), 4096);
+        UT_ASSERT_EQ_INT(rtk_flash_check_marking(marked, &probe.sfdp, 0x200000u), RTK_MARKING_INCOMPLETE);
+        UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, marked), -1);
+        UT_ASSERT(!s.chip.profile);
+        UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, NULL), 0);
+        UT_ASSERT(!s.chip.profile);
+    }
 
     UT_ASSERT_EQ_INT(rtk_flash_read_probe_info(&s, &probe), 0);
     UT_ASSERT_EQ_INT(rtk_flash_resolve_profile(&s, &probe, rtk_flash_profile("MX25L1606E")), 0);
@@ -963,6 +983,13 @@ UTEST(protection, temporary_unlock_preserves_power_on_status) {
         UT_ASSERT_EQ_HEX(m.regs[0x63], 0x50);
         UT_ASSERT_EQ_INT(write_checked(&s, 0x62, 0x50), -1);
         UT_ASSERT_EQ_INT(write_checked(&s, 0x63, 0x06), -1);
+        /* Reject the nonvolatile prefix during both unlocking and cleanup. */
+        for (unsigned cleanup = 0; cleanup <= 1; ++cleanup) {
+            s.cleaning_up = cleanup != 0;
+            UT_ASSERT_EQ_INT(write_checked(&s, 0x60, 0x70), -1);
+            UT_ASSERT_EQ_INT(write_checked(&s, 0x60, 0x71), -1);
+        }
+        s.cleaning_up = false;
         /* A power cut here would reload these two nonvolatile bytes. */
         UT_ASSERT_EQ_HEX(m.nv_sr1, 0x1c);
         UT_ASSERT_EQ_HEX(m.nv_sr2, 0x02);

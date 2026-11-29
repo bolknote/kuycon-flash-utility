@@ -36,6 +36,12 @@ typedef enum {
     RTK_SFDP_REQUIRED
 } RtkSfdpMode;
 
+typedef enum {
+    RTK_MARKING_CONFLICT,
+    RTK_MARKING_INCOMPLETE,
+    RTK_MARKING_MATCH
+} RtkMarkingMatch;
+
 typedef struct {
     const char *model;
     uint8_t jedec[3];
@@ -126,6 +132,7 @@ const RtkFlashProfile *rtk_flash_profile(const char *model);
 int rtk_flash_select_profile(RtkFlashSession *, const RtkFlashProfile *);
 int rtk_flash_read_status(RtkFlashSession *, RtkFlashStatus *);
 int rtk_flash_read_probe_info(RtkFlashSession *, RtkFlashProbeInfo *);
+RtkMarkingMatch rtk_flash_check_marking(const RtkFlashProfile *, const RtkSfdpInfo *, uint32_t capacity);
 bool rtk_flash_marking_fits(const RtkFlashProfile *, const RtkSfdpInfo *, uint32_t capacity);
 int rtk_flash_resolve_profile(RtkFlashSession *, const RtkFlashProbeInfo *,
                               const RtkFlashProfile *marked);

@@ -72,17 +72,18 @@ static int dump_sink(void *context, uint32_t offset, const uint8_t *data, size_t
 }
 
 static void usage(FILE *out) {
-    fputs("g32x-dump 0.1 — Kuycon G32X flash reader (Apple Silicon, macOS 13+)\n"
+    fputs("g32x-dump 0.1 — Kuycon G32X flash reader (macOS 13+, Intel and Apple Silicon)\n"
           "\n"
           "  g32x-dump                 back up the display to a new file\n"
           "  g32x-dump list\n"
           "  g32x-dump probe [--service 0xID] [--report probe.json]\n"
           "  g32x-dump id    [--service 0xID] [--report id.json]\n"
-          "  g32x-dump dump  [--service 0xID] [--output G32X-backup.bin]\n"
+          "  g32x-dump dump  [--service 0xID] [--output G32X-backup.bin] [--fast]\n"
           "  g32x-dump recover [--service 0xID]\n"
           "\n"
           "Common options: --delay-us 200; --trace trace.jsonl\n"
           "Dump options: --chunk 128 (1..256); --report file.json\n"
+          "  --fast  compare two block sizes for a quicker diagnostic capture\n"
           "Without --service, exactly one G32X with valid EDID must be present.\n"
           "probe reads the ISP register. id and dump enter ISP and restart the\n"
           "monitor on exit. The picture may temporarily disappear.\n"
@@ -100,8 +101,13 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
         usage(stderr); return 2;
     }
     NSMutableDictionary<NSString *, NSString *> *options = [NSMutableDictionary new];
+    bool fast = false;
     for (int i = implicit_dump ? 1 : 2; i < argc; ++i) {
         NSString *key = [NSString stringWithUTF8String:argv[i]];
+        if ([key isEqual:@"--fast"] && [command isEqual:@"dump"] && !fast) {
+            fast = true;
+            continue;
+        }
         if (!key || ![@[@"--service", @"--output", @"--report", @"--chunk", @"--delay-us", @"--trace"] containsObject:key] || i+1 >= argc || options[key]) {
             fprintf(stderr, "Invalid or duplicate option: %s\n", argv[i]); return 2;
         }
@@ -274,15 +280,17 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                         @throw @"Capacity not verified for this G32X flash ID. ID recorded; skipping the assumed 2 MiB read.";
                     RtkSfdpInfo sf = {0};
                     int sf_rc = rtk_read_sfdp(&session, &sf);
-                    if (sf_rc)
+                    if (sf_rc) {
                         report[@"sfdp_read_error"] = session.error[0] ?
                             [NSString stringWithUTF8String:session.error] : @"Unreadable SFDP table";
-                    if (!sf_rc || sf.supported) {
+                        if (interrupted) @throw @"Interrupted while reading SFDP.";
+                    }
+                    if (!sf_rc || (sf.supported && sf.raw_bfpt_len > 0)) {
                         report_sfdp(report, &sf);
                         if (sf_rc) [report removeObjectForKey:@"sfdp_tables"]; /* Partial vendor capture. */
                         const char *error = rtk_sfdp_capacity_error(&sf, flash.capacity);
                         if (error) @throw [NSString stringWithUTF8String:error];
-                    }
+                    } else if (sf.supported) @throw report[@"sfdp_read_error"];
                     exit_code = 5;
                     /* Compare single-byte and chosen-size reads before a full
                      * dump. This catches API framing/offset quirks that could
@@ -300,8 +308,11 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                     if (!image) { exit_code = 6; @throw @"Out of memory allocating dump buffer."; }
                     DumpSink sink = {.fd = dump_fd, .capacity = flash.capacity, .image = image.mutableBytes};
                     NSString *first_hash = nil;
-                    size_t reference_chunk = backup_reference_chunk(chunk);
+                    size_t reference_chunk = fast ? fast_dump_reference_chunk(chunk) : backup_reference_chunk(chunk);
+                    bool bytewise = chunk == 1 || reference_chunk == 1;
                     report[@"backup_read_chunks"] = @[@(chunk), @(reference_chunk)];
+                    report[@"backup_verification_method"] = bytewise ? @"bytewise_and_block" : @"two_block_sizes";
+                    if (!bytewise) fprintf(stderr, "Fast capture uses two block sizes. Both reads can share a FIFO error.\n");
                     for (unsigned pass = 1; pass <= 2; ++pass) {
                         sink.pass = pass; sink.done = 0; sink.file_error = false; sink.error[0] = 0; sink.last_progress = milliseconds(NULL);
                         CC_SHA256_Init(&sink.hash);
@@ -341,8 +352,9 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                         exit_code = 6; @throw @"Could not publish the dump without overwriting an existing file. The .partial file was retained.";
                     }
                     report[@"dump_file"] = output;
-                    report[@"dump_verified"] = @YES;
-                    printf("Dump saved: %s\nSHA-256: %s\n", output.fileSystemRepresentation, first_hash.UTF8String);
+                    report[@"dump_verified"] = @(bytewise);
+                    printf("%s saved: %s\nSHA-256: %s\n", bytewise ? "Verified backup" : "Fast capture",
+                           output.fileSystemRepresentation, first_hash.UTF8String);
                     exit_code = interrupted ? 130 : 0;
                 }
             }

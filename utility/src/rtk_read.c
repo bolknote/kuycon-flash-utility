@@ -82,6 +82,7 @@ void rtk_init(RtkSession *s, RtkIO io) {
 }
 
 int rtk_probe(RtkSession *s, uint8_t *mode) {
+    if (!mode) return fail(s, "Invalid probe output pointer.");
     uint8_t a, b, c;
     if (read_reg(s, 0x6f, &a) || read_reg(s, 0x6f, &b) || read_reg(s, 0x6f, &c))
         return -1;
@@ -132,6 +133,7 @@ static int read_id_once(RtkSession *s, uint8_t id[3]) {
 
 int rtk_identify(RtkSession *s, RtkFlash *flash) {
     if (!s->entered) return fail(s, "ISP entry has not been confirmed.");
+    if (!flash) return fail(s, "Invalid identify output pointer.");
     memset(flash, 0, sizeof(*flash));
     if (read_id_once(s, flash->jedec)) return -1;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {

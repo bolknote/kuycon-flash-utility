@@ -9,7 +9,7 @@ Hardware tests used one Kuycon G32X with a Realtek RTD2738 controller, connected
 | Operation | Physical G32X | Software model |
 | --- | --- | --- |
 | Identify the flash | Read JEDEC ID `C2 20 15`. The chip’s SFDP table reported 2 MiB of storage and a 4 KiB erase unit. | Checked profile selection and rejection of conflicting chip data. |
-| Back up the main flash | An earlier build read all 2 MiB twice with the same block size. The reads matched byte for byte and by SHA-256. The monitor returned to normal mode. | The current build compares single-byte and block transfers across the entire chip. Tests caught repeatable corruption past the initial sample and at the last byte. |
+| Back up the main flash | An earlier build read all 2 MiB twice with the same block size. The reads matched byte for byte and by SHA-256. The monitor returned to normal mode. | The default backup caught repeatable block-read errors past the initial sample and at the last byte. Tests also cover fast diagnostic captures. |
 | Write a firmware update | **Untested** | Erased and programmed changed units, preserved the settings bank, verified the full image and restored write protection. |
 | Roll back a failed write | **Untested** | Restored the remaining sectors after a local defect, stopped further writes on a disconnect or chip change, and withheld restart for an unverified image. |
 
@@ -43,6 +43,8 @@ Connect one G32X and choose a new output filename. The screen may briefly go bla
 
 Keep `backup.bin.json` alongside `backup.bin`. The report records the backup hash, verification result and whether the monitor returned to normal mode. Running `g32x-dump` without arguments picks a unique filename automatically.
 
+By default, the reader compares a full block read with a full byte-at-a-time read. On a 2 MiB chip the bytewise pass alone takes 2,097,152 transfers. For a quicker diagnostic capture, run `g32x-dump --fast --output capture.bin`. With default settings it reads in 128-byte and 64-byte blocks. A persistent block-read error can affect both passes, so the report records `dump_verified: false` even when their hashes agree.
+
 ## Preview an update offline
 
 Obtain a firmware image for your exact G32X hardware revision from your supplier. Replace `candidate.bin` with its path. This command compares the image with the saved backup without connecting to the monitor.
@@ -52,6 +54,8 @@ Obtain a firmware image for your exact G32X hardware revision from your supplier
 ```
 
 When the backup’s own report establishes the erase size, `plan.json` lists the offsets and total bytes that the update would erase. For older backups with unknown geometry, the planner gives estimates for 4 KiB and 64 KiB erase units. The plan preserves settings bank `0x1A` by default.
+
+An offline plan can use a completed fast capture. Its report records `source_dump_verified: false`. The writer always takes a fresh backup with full bytewise and block verification, including when the candidate appears to match the installed image.
 
 ## Write an update (experimental)
 

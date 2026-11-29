@@ -4,6 +4,7 @@
 # Flash backups and sidecar reports produced outside local/
 *.bin
 *.partial
+.g32x-report-*.tmp
 *.bin.json
 *.bin.flash.json
 *.trace.jsonl

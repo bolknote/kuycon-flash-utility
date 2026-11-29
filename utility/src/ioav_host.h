@@ -197,7 +197,18 @@ static int reserve_report(NSString *path, NSString *partial) {
     return -1;
 }
 
-static bool finish_report(int fd, NSString *partial, NSString *path, NSDictionary *report) {
+static bool names_file(NSString *path, const struct stat *file) {
+    struct stat named;
+    return lstat(path.fileSystemRepresentation, &named) == 0 &&
+           named.st_dev == file->st_dev && named.st_ino == file->st_ino;
+}
+
+/* Consumes the exclusive descriptor. Remove our own incomplete file on failure. */
+static bool save_report_stage(int fd, NSString *path, NSDictionary *report, struct stat *file) {
+    if (fstat(fd, file) || !names_file(path, file)) {
+        close(fd);
+        return false;
+    }
     NSData *json = [NSJSONSerialization dataWithJSONObject:report
                         options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:NULL];
     bool ready = json && !write_all(fd, json.bytes, json.length) && !write_all(fd, "\n", 1);
@@ -208,13 +219,38 @@ static bool finish_report(int fd, NSString *partial, NSString *path, NSDictionar
         ready = fsync(fd) == 0;
 #endif
     }
-    struct stat opened, named;
-    bool own_stage = !fstat(fd, &opened) && !lstat(partial.fileSystemRepresentation, &named) &&
-                     opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
     if (close(fd)) ready = false;
-    if (!own_stage) return false;
-    if (ready && !publish_file(partial, path, nil)) return true;
-    unlink(partial.fileSystemRepresentation);
+    if (!names_file(path, file)) return false;
+    if (!ready) unlink(path.fileSystemRepresentation);
+    return ready;
+}
+
+static bool finish_report(int fd, NSString *partial, NSString *path, NSDictionary *report) {
+    /* Keep recovery metadata and the file-error outcome durable before trying
+     * to publish. A failure on the destination volume can prevent any rewrite. */
+    NSMutableDictionary *diagnostic = [report mutableCopy];
+    NSNumber *operation = report[@"exit_code"];
+    diagnostic[@"operation_exit_code"] = operation;
+    diagnostic[@"exit_code"] = operation.intValue ? operation : @6;
+    diagnostic[@"success"] = @NO;
+    diagnostic[@"report_error"] = @"The final JSON report was not published.";
+    struct stat reservation;
+    if (!save_report_stage(fd, partial, diagnostic, &reservation)) return false;
+
+    NSString *name = [NSString stringWithFormat:@".g32x-report-%@.tmp", NSUUID.UUID.UUIDString];
+    NSString *temp = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:name];
+    int temp_fd = reserve_file(temp);
+    struct stat payload;
+    if (temp_fd >= 0 && save_report_stage(temp_fd, temp, report, &payload)) {
+        if (names_file(partial, &reservation) && !publish_file(temp, path, nil)) {
+            if (names_file(partial, &reservation) && unlink(partial.fileSystemRepresentation))
+                fprintf(stderr, "Report published. Could not remove %s\n", partial.fileSystemRepresentation);
+            return true;
+        }
+        if (names_file(temp, &payload)) unlink(temp.fileSystemRepresentation);
+    }
+    if (names_file(partial, &reservation))
+        fprintf(stderr, "Report retained at %s\n", partial.fileSystemRepresentation);
     return false;
 }
 

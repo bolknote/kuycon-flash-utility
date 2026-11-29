@@ -10,6 +10,7 @@
 
 #ifdef G32X_TESTING
 static NSString *test_lock_directory;
+static int (*test_lock_fstat)(int, struct stat *);
 static long (*test_case_sensitivity)(const char *, int);
 #endif
 
@@ -27,7 +28,19 @@ static int acquire_display_lock(NSString *key) {
                   O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
     if (fd < 0) return -1;
     struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 || flock(fd, LOCK_EX | LOCK_NB)) {
+#ifdef G32X_TESTING
+    int rc = test_lock_fstat ? test_lock_fstat(fd, &st) : fstat(fd, &st);
+#else
+    int rc = fstat(fd, &st);
+#endif
+    if (rc || !S_ISREG(st.st_mode) || st.st_nlink != 1 || flock(fd, LOCK_EX | LOCK_NB)) {
+        close(fd);
+        return -1;
+    }
+    /* flock works on a read-only descriptor. Keep our empty lock readable by
+     * other accounts, including after creation under a restrictive umask. */
+    if (st.st_uid == geteuid() && st.st_size == 0 && (st.st_mode & 0444) != 0444 &&
+        fchmod(fd, (mode_t)((st.st_mode & 0777) | 0444))) {
         close(fd);
         return -1;
     }

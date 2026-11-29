@@ -91,7 +91,8 @@ static bool read_saved_sfdp(NSDictionary *metadata, uint32_t capacity, RtkSfdpIn
     if ((header_hex || [supported isEqual:@YES]) && !read_hex(header_hex, header, sizeof(header)))
         @throw @"Invalid saved SFDP header.";
     if ([supported isEqual:@NO]) {
-        if (bfpt_hex || tables || rtk_flash_parse_sfdp(header, NULL, 0, sf) || sf->supported)
+        if (bfpt_hex || tables || !rtk_sfdp_header_is_blank(header) ||
+            rtk_flash_parse_sfdp(header, NULL, 0, sf))
             @throw @"Saved SFDP support flag conflicts with the supplied tables or header.";
         return true;
     }
@@ -137,10 +138,22 @@ static uint32_t offline_erase_unit(NSString *dump, NSString *status_path, NSStri
         manifest = read_report(path);
         bool writer = [manifest[@"command"] isEqual:@"flash"];
         if ((!writer && ![manifest[@"command"] isEqual:@"dump"]) ||
-            ![manifest[writer ? @"backup_verified" : @"dump_verified"] isEqual:@YES] ||
             ![manifest[writer ? @"backup_sha256" : @"sha256"] isEqual:hash] ||
             ![manifest[@"capacity_bytes"] isEqual:@(capacity)])
             @throw @"The adjacent backup report does not match the supplied dump.";
+        bool verified = [manifest[writer ? @"backup_verified" : @"dump_verified"] isEqual:@YES];
+        if (!verified) {
+            /* A completed fast capture is suitable for an offline comparison. */
+            if (writer || ![manifest[@"dump_verified"] isEqual:@NO] ||
+                ![manifest[@"backup_verification_method"] isEqual:@"two_block_sizes"] ||
+                ![manifest[@"two_full_reads_identical"] isEqual:@YES] ||
+                ![manifest[@"g32x_firmware_markers_found"] isEqual:@YES] ||
+                ![manifest[@"verification_sha256"] isEqual:hash] ||
+                ![manifest[@"dump_file"] isKindOfClass:NSString.class] || ![manifest[@"dump_file"] length])
+                @throw @"The adjacent backup report does not describe a completed capture.";
+            fprintf(stderr, "Planning from a fast capture. The full dump has no bytewise verification.\n");
+        }
+        report[@"source_dump_verified"] = @(verified);
         break;
     }
     NSDictionary *status = status_path ? read_report(status_path) : nil;
@@ -154,7 +167,7 @@ static uint32_t offline_erase_unit(NSString *dump, NSString *status_path, NSStri
                      (marked && memcmp(marked->jedec, id_bytes, sizeof(id_bytes)))))
         @throw @"Reported JEDEC ID conflicts with the dump capacity or marked chip.";
     if (status) {
-        report[@"status_identity_matched"] = @NO;
+        report[@"status_metadata_consistent"] = @NO;
         if (manifest) {
             id md = manifest[@"display"], sd = status[@"display"];
             uint8_t backup_edid[32], status_edid[32], backup_id[3];
@@ -190,8 +203,8 @@ static uint32_t offline_erase_unit(NSString *dump, NSString *status_path, NSStri
      * The sidecar's full-array hash binds its geometry to these dump bytes.
      * A separate status capture can expose conflicts but cannot supply that binding. */
     if (status && manifest) report[@"status_metadata_consistent"] = @YES;
-    if (marked && ((have_backup && !rtk_flash_marking_fits(marked, &backup_sf, capacity)) ||
-                   (have_status && !rtk_flash_marking_fits(marked, &status_sf, capacity))))
+    if (marked && ((have_backup && rtk_flash_check_marking(marked, &backup_sf, capacity) == RTK_MARKING_CONFLICT) ||
+                   (have_status && rtk_flash_check_marking(marked, &status_sf, capacity) == RTK_MARKING_CONFLICT)))
         @throw @"Marked profile conflicts with the saved SFDP.";
     if (have_backup) {
         uint32_t unit = rtk_sfdp_uniform_erase20(&backup_sf, capacity);
@@ -242,7 +255,7 @@ static void flash_progress_cb(void *ctx, uint32_t sector, uint32_t done, uint32_
 }
 
 static void usage(FILE *out) {
-    fputs("g32x-flash 0.1 — Kuycon G32X SPI NOR flasher (Apple Silicon, macOS 13+)\n"
+    fputs("g32x-flash 0.1 — Kuycon G32X SPI NOR flasher (macOS 13+, Intel and Apple Silicon)\n"
           "\n"
           "  g32x-flash firmware.bin    back up, update and verify a G32X\n"
           "  g32x-flash list\n"
@@ -699,6 +712,8 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                         if (!varied_sample(s1, sizeof(s1)))
                             @throw @"Uniform flash sample. Cannot verify the backup read path.";
                         /* Read full current flash (and verify with second pass before flashing). */
+                        if (is_flash)
+                            fprintf(stderr, "Reading the full %u-byte backup in block and bytewise passes.\n", chip.capacity);
                         NSMutableData *current = [NSMutableData dataWithLength:chip.capacity];
                         if (!current) { exit_code = 6; @throw @"Out of memory allocating flash buffer."; }
                         MemSink cur_sink = {current.mutableBytes, chip.capacity, 0};
@@ -716,6 +731,7 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                             MemSink ver_sink = {verify_cur.mutableBytes, chip.capacity, 0};
                             size_t reference_chunk = backup_reference_chunk(read_chunk);
                             report[@"backup_read_chunks"] = @[@(read_chunk), @(reference_chunk)];
+                            report[@"backup_verification_method"] = @"bytewise_and_block";
                             if (rtk_flash_read_region(&session, 0, RTK_REFERENCE_PREFIX, reference_chunk, mem_sink, &ver_sink) ||
                                 rtk_flash_read_region(&session, RTK_REFERENCE_PREFIX, chip.capacity - RTK_REFERENCE_PREFIX,
                                                       reference_chunk, mem_sink, &ver_sink))
