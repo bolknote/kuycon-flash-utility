@@ -79,11 +79,13 @@ Exit status
   3  Display selection or passive access failed
   4  ISP entry or identification failed
   5  Read or verification failed
-  6  File operation failed
+  6  File operation or delivery of required command output failed
   7  Return to normal mode was not confirmed
   130  Cancelled; ISP exit attempted
 
 A verified backup can exist with exit status 7. The JSON report records backup verification and display recovery separately. After reset, last_transport_error may retain a NACK or a disconnected old channel. reset_confirmed=true means a subsequent read on the reidentified display confirmed normal mode.
+
+The tools finish ISP cleanup and publish the requested report before printing final diagnostics. A closed output pipe on list, probe, id, status or plan returns status 6. A completed backup, update or reset keeps its result if its final notice cannot be displayed.
 
 Planning a firmware update
 

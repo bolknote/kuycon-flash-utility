@@ -31,6 +31,8 @@ typedef struct {
     unsigned status_write_ms, erase_ms_after_lost_ack;
     uint64_t flash_busy_until;
     unsigned erase_ms, program_ms;
+    unsigned mode_reads_until_loss;
+    uint8_t mode_after_loss;
     uint64_t erase_busy_until, program_busy_until, fifo_ready_at;
     bool cancel_while_flash_busy;
     uint8_t fifo[RTK_FLASH_PAGE_SIZE];
@@ -102,6 +104,8 @@ static int nor_read(void *ctx, uint8_t reg, uint8_t *out, size_t len) {
         return 0;
     }
     if (reg == 0x6f) {
+        if (m->mode_reads_until_loss && --m->mode_reads_until_loss == 0)
+            m->regs[reg] = m->mode_after_loss;
         out[0] = m->regs[reg];
         if (m->time < m->fifo_ready_at) out[0] &= (uint8_t)~0x10u;
         if (m->time < m->program_busy_until) out[0] |= 0x20u;
@@ -431,6 +435,61 @@ UTEST(rcdtool, stuck_erase_completion_stops_before_page_program) {
     UT_ASSERT_EQ_U64(m.resets, 0);
     free(original);
     free(target);
+    nor_free(&m);
+}
+
+UTEST(rcdtool, mode_loss_stops_staging_launch_and_completion) {
+    static const struct {
+        unsigned poll;
+        uint8_t mode;
+        unsigned writes, fifo_bytes, launches;
+    } cases[] = {
+        {1, 0x10, 0, 0, 0},   /* idle before setting the opcode */
+        {2, 0x00, 5, 0, 0},   /* FIFO still busy */
+        {2, 0x10, 5, 0, 0},   /* FIFO appears ready */
+        {3, 0x10, 6, 256, 0}, /* page staged, before launch */
+        {4, 0x20, 7, 0, 1},   /* launch acknowledged, still busy */
+        {4, 0x00, 7, 0, 1},   /* launch acknowledged, appears complete */
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        NorMock m;
+        RtkFlashSession s;
+        UT_ASSERT_EQ_INT(open_reference_macronix(&m, &s), 0);
+        m.mode_reads_until_loss = cases[i].poll;
+        m.mode_after_loss = cases[i].mode;
+        unsigned writes_before = m.writes;
+        uint64_t start = m.time;
+        uint8_t pages[257] = {1};
+        UT_ASSERT_EQ_INT(rtk_flash_program_page(&s, 0x012000, pages, sizeof(pages), 256), -1);
+        UT_ASSERT_STR_CONTAINS(s.error, "ISP mode lost");
+        UT_ASSERT(m.time - start < 100); /* fail at the first lost sample, even while busy */
+        UT_ASSERT_EQ_U64(m.writes - writes_before, cases[i].writes);
+        UT_ASSERT_EQ_U64(m.fifo_len, cases[i].fifo_bytes);
+        UT_ASSERT_EQ_U64(m.programs, cases[i].launches);
+        UT_ASSERT_EQ_INT(s.image_unverified, cases[i].launches != 0);
+        UT_ASSERT_EQ_INT(rtk_flash_finish(&s), -1);
+        UT_ASSERT_EQ_U64(m.writes - writes_before, cases[i].writes);
+        UT_ASSERT(s.protection_pending && !s.reset_attempted);
+        nor_free(&m);
+    }
+}
+
+UTEST(rcdtool, erased_prefix_does_not_arm_or_skip_the_first_nonempty_transfer) {
+    NorMock m;
+    RtkFlashSession s;
+    UT_ASSERT_EQ_INT(open_reference_macronix(&m, &s), 0);
+    const uint32_t addr = 0x012000;
+    uint8_t pages[2 * RTK_FLASH_PAGE_SIZE];
+    memset(pages, 0xff, sizeof(pages));
+    memset(m.mem + addr, 0xff, sizeof(pages));
+    unsigned writes_before = m.writes;
+    UT_ASSERT_EQ_INT(rtk_flash_program_page(&s, addr, pages, sizeof(pages), 256), 0);
+    UT_ASSERT_EQ_U64(m.writes, writes_before);
+    UT_ASSERT(!s.image_unverified);
+    pages[sizeof(pages) - 1] = 0x55;
+    UT_ASSERT_EQ_INT(rtk_flash_program_page(&s, addr, pages, sizeof(pages), 256), 0);
+    UT_ASSERT_EQ_U64(m.programs, 1);
+    UT_ASSERT(memcmp(pages, m.mem + addr, sizeof(pages)) == 0);
     nor_free(&m);
 }
 

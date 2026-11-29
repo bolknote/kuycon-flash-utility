@@ -10,6 +10,7 @@ from pathlib import Path
 import resource
 import select
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -59,34 +60,78 @@ def respond_at_prompt(proc, respond, timeout=10):
     return out, bytes(seen) + err
 
 
-def interrupt_blocked_output(args, stream, sig):
+@contextmanager
+def pipe_ends():
     reader, writer = os.pipe()
     try:
-        os.set_blocking(writer, False)
-        try:
-            while True:
-                os.write(writer, b'x' * 4096)
-        except BlockingIOError:
-            pass
-        os.set_blocking(writer, True)
-        outputs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        outputs[stream] = writer
-        with managed_process(args, stdin=subprocess.DEVNULL, **outputs) as proc:
-            # This descriptor shares its status flags with the child's stream.
-            # Wait until the CLI is actually trying to write to the full pipe.
-            deadline = time.monotonic() + 10
-            while os.get_blocking(writer):
-                if proc.poll() is not None or time.monotonic() >= deadline:
-                    raise AssertionError(f'Process did not reach the blocked {stream} write')
-                time.sleep(0.01)
-            proc.send_signal(sig)
-            out, err = proc.communicate(timeout=max(0, deadline - time.monotonic()))
-            if not os.get_blocking(writer):
-                raise AssertionError(f'Child left {stream} nonblocking')
-            return subprocess.CompletedProcess(args, proc.returncode, out, err)
+        yield reader, writer
     finally:
         os.close(reader)
         os.close(writer)
+
+
+@contextmanager
+def closed_output():
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        yield writer
+    finally:
+        os.close(writer)
+
+
+def fill_pipe(writer):
+    blocking = os.get_blocking(writer)
+    os.set_blocking(writer, False)
+    filled = 0
+    try:
+        for chunk in (b'x' * 4096, b'x'):
+            try:
+                while True:
+                    filled += os.write(writer, chunk)
+            except BlockingIOError:
+                pass
+    finally:
+        os.set_blocking(writer, blocking)
+    return filled
+
+
+def wait_for_write_event(channel, expected):
+    event = channel.recv(1)
+    if event != expected:
+        raise AssertionError(f'Expected console event {expected!r}, got {event!r}')
+
+
+@contextmanager
+def observe_write(args, stream, *, gate=False, env=None, **outputs):
+    parent, child = socket.socketpair()
+    with parent, child:
+        parent.settimeout(10)
+        settings = dict(os.environ if env is None else env, G32X_TEST_CONSOLE_SYNC_FD=str(child.fileno()))
+        if stream == 'stderr':
+            settings['G32X_TEST_WATCH_STDERR'] = '1'
+        if gate:
+            settings['G32X_TEST_GATE_WRITE'] = '1'
+        with managed_process(args, stdin=subprocess.DEVNULL, env=settings,
+                             pass_fds=(child.fileno(),), **outputs) as proc:
+            child.close()
+            wait_for_write_event(parent, b'R' if gate else b'W')
+            yield proc, parent
+
+
+def interrupt_blocked_output(args, stream, sig):
+    with pipe_ends() as (_, writer):
+        fill_pipe(writer)
+        outputs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        outputs[stream] = writer
+        with observe_write(args, stream, **outputs) as (proc, _):
+            if not os.get_blocking(writer):
+                raise AssertionError(f'Child mutated {stream} to nonblocking')
+            proc.send_signal(sig)
+            out, err = proc.communicate(timeout=5)
+            if not os.get_blocking(writer):
+                raise AssertionError(f'Child left {stream} nonblocking')
+            return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
 class TestDumpCLI(unittest.TestCase):
@@ -307,7 +352,7 @@ class TestFlashCLI(unittest.TestCase):
             data[12:23] = b'Kuycon G32X'
             data[32:39] = b'RTD2738'
             fw.write_bytes(data)
-            for action in ('no', 'sigint', 'partial', 'eof', 'pending', 'accepted'):
+            for action in ('no', 'sigint', 'partial', 'partial-nonblocking', 'eof', 'pending', 'accepted'):
                 with self.subTest(action=action):
                     report = root / f'{action}.json'
                     backup = root / f'{action}.bin'
@@ -319,15 +364,16 @@ class TestFlashCLI(unittest.TestCase):
                         backup.write_bytes(b'existing backup')
                     master, slave = pty.openpty()
                     try:
-                        if action == 'partial':
+                        if action.startswith('partial'):
                             tty.setcbreak(slave)
+                            os.set_blocking(slave, action == 'partial')
                         with managed_process(args, cwd=root, env=env, stdin=slave,
                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
                             if action == 'pending':
                                 _, err = proc.communicate(timeout=5)  # No input or second signal.
                             else:
                                 def respond():
-                                    if action == 'partial':
+                                    if action.startswith('partial'):
                                         os.write(master, b'y')
                                         proc.send_signal(signal.SIGHUP)
                                     elif action == 'sigint':
@@ -338,7 +384,7 @@ class TestFlashCLI(unittest.TestCase):
                                 self.assertIn(b'[y/N]', err)
                             expected = 6 if action == 'accepted' else 130
                             self.assertEqual(proc.returncode, expected, err)
-                            self.assertTrue(os.get_blocking(slave))
+                            self.assertEqual(os.get_blocking(slave), action != 'partial-nonblocking')
                     finally:
                         os.close(slave)
                         os.close(master)
@@ -455,9 +501,9 @@ class TestFlashCLI(unittest.TestCase):
                 data[offset] = 1
             image.write_bytes(data)
             path = root / 'plan.json'
-            result = run_bin(TEST_FLASH, '--cli', 'plan', str(image), '--from-dump', str(dump),
-                             '--allow-missing-markers', '--preserve-range', '0xf000:0x2000',
-                             '--preserve-range', '0x10000:0x1000', '--report', str(path))
+            args = ['--cli', 'plan', str(image), '--from-dump', str(dump), '--allow-missing-markers',
+                    '--preserve-range', '0xf000:0x2000', '--preserve-range', '0x10000:0x1000']
+            result = run_bin(TEST_FLASH, *args, '--report', str(path))
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(path.read_bytes())
             comparison = report['bank_comparison']
@@ -473,6 +519,17 @@ class TestFlashCLI(unittest.TestCase):
             self.assertEqual(banks[-1]['length_bytes'], 4096)
             self.assertEqual(report['erase_bytes_if_4k'], 8192)
             self.assertIn(b'Raw image matches 30 of 33 banks', result.stdout)
+            self.assertIn(b'Bank 0x00  1 differing byte, 1 preserved, 0 after preservation.', result.stdout)
+            # Closed stdout on offline plan reports exit 6 while retaining computed plan metadata.
+            broken = root / 'broken_plan.json'
+            with closed_output() as fd:
+                res = subprocess.run([TEST_FLASH, *args, '--report', broken], stdout=fd, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(res.returncode, 6, res.stderr)
+            broken_report = json.loads(broken.read_bytes())
+            self.assertNotIn('offline_plan', broken_report)
+            self.assertEqual(broken_report['current_sha256'], report['current_sha256'])
+            self.assertEqual(broken_report['merged_sha256'], report['merged_sha256'])
+            self.assertFalse(broken_report['flash_modified'])
 
 
 class TestSavedSFDP(unittest.TestCase):
@@ -570,6 +627,7 @@ class TestSavedSFDP(unittest.TestCase):
             ('dump_verified_int', dict(full, dump_verified=1), None),
             ('status_success_int', full, dict(full, command='status', success=1)),
             ('header_count_bool', dict(one_table, sfdp_header_count=True), None),
+            ('header_count_float', dict(one_table, sfdp_header_count=1.0), None),
         ]:
             with self.subTest(bad_json_type=bad_name):
                 result, report = self.plan(bad_manifest, status=bad_status)
@@ -630,6 +688,18 @@ class TestSavedSFDP(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(report['erase_unit_bytes'], 65536)
 
+    def test_capacity_is_compared_by_value_in_both_reports(self):
+        size = self.dump.stat().st_size
+        for capacity, expected in [(float(size), 0), (size + 0.5, 2), (True, 2), (str(size), 2)]:
+            altered = dict(self.manifest, capacity_bytes=capacity)
+            for source, backup, status in [('backup', altered, None), ('status', self.manifest, altered)]:
+                with self.subTest(source=source, capacity=capacity):
+                    result, report = self.plan(backup, status=status)
+                    self.assertEqual(result.returncode, expected, report)
+                    if expected == 0:
+                        self.assertTrue(report['offline_plan'])
+                        self.assertEqual(report['erase_unit_bytes'], 4096)
+
     def test_offline_plan_cancels_during_metadata_and_output(self):
         self.sidecar.unlink()
         status = self.root / 'status.json'
@@ -652,6 +722,11 @@ class TestSavedSFDP(unittest.TestCase):
                 if stream == 'stderr':
                     self.assertEqual(result.stdout, b'')
                     self.assertNotIn('sectors_changed', report)
+                    self.assertNotIn('merged_sha256', report)
+                else:
+                    self.assertEqual(report['current_sha256'], self.manifest['sha256'])
+                    self.assertEqual(report['merged_sha256'], self.manifest['sha256'])
+                    self.assertFalse(report['flash_modified'])
 
     def test_fast_capture_can_inform_an_offline_plan(self):
         self.dump = self.root / 'fast.bin'
@@ -753,6 +828,119 @@ class TestHostFailures(unittest.TestCase):
                 self.assertNotIn('interrupted_during_cleanup', report)
                 self.assertFalse(report['entry_attempted'])
                 self.assertFalse(Path(str(path) + '.partial').exists())
+
+    def test_probe_id_and_status_require_delivery_of_the_result(self):
+        for binary, command in [(TEST_MAIN, 'probe'), (TEST_MAIN, 'id'), (TEST_FLASH, 'status')]:
+            for cancel in (False, True):
+                with self.subTest(command=command, cancel=cancel), tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / 'result.json'
+                    args = [binary, '--cli', command, '--report', path]
+                    if cancel:
+                        result = interrupt_blocked_output(args, 'stdout', signal.SIGINT)
+                    else:
+                        with closed_output() as writer:
+                            result = subprocess.run(args, stdout=writer, stderr=subprocess.PIPE, timeout=5)
+                    report = json.loads(path.read_bytes())
+                    self.assertEqual(result.returncode, 130 if cancel else 6, report)
+                    self.assertEqual(report['exit_code'], result.returncode)
+                    self.assertFalse(report['success'])
+                    self.assertIn('Interrupted' if cancel else 'stdout', report['error'])
+                    self.assertNotIn('interrupted_during_cleanup', report)
+                    self.assertEqual(report['entry_attempted'], command != 'probe')
+                    self.assertEqual(report['reset_confirmed'], command != 'probe')
+
+    def test_isp_cleanup_completes_with_both_output_pipes_full(self):
+        for binary, command in [(TEST_MAIN, 'id'), (TEST_FLASH, 'status')]:
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'session.json'
+                args = [binary, '--cli', command, '--report', path]
+                with pipe_ends() as (_, out), pipe_ends() as (_, err):
+                    fill_pipe(out)
+                    with observe_write(args, 'stdout', stdout=out, stderr=err) as (proc, _):
+                        fill_pipe(err)  # Active ISP session; neither consumer will drain.
+                        proc.send_signal(signal.SIGINT)
+                        self.assertEqual(proc.wait(timeout=5), 130)
+                report = json.loads(path.read_bytes())
+                self.assertTrue(report['entry_attempted'])
+                self.assertTrue(report['reset_confirmed'])
+                self.assertEqual(report['exit_code'], 130)
+                self.assertFalse(report['success'])
+
+    def test_competing_writer_can_fill_stdout_immediately_before_write(self):
+        for blocking in (True, False):
+            with self.subTest(blocking=blocking), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'list.json'
+                args = [TEST_MAIN, '--cli', 'list', '--report', path]
+                with pipe_ends() as (_, writer):
+                    os.set_blocking(writer, blocking)
+                    with observe_write(args, 'stdout', gate=True, stdout=writer, stderr=subprocess.PIPE) as (proc, sync):
+                        self.assertEqual(os.get_blocking(writer), blocking)
+                        self.assertGreater(fill_pipe(writer), 0)
+                        sync.sendall(b'G')
+                        wait_for_write_event(sync, b'W')
+                        proc.send_signal(signal.SIGINT)
+                        _, err = proc.communicate(timeout=5)
+                        self.assertEqual(proc.returncode, 130, err)
+                        self.assertEqual(os.get_blocking(writer), blocking)
+                self.assertEqual(json.loads(path.read_bytes())['error'], 'Interrupted.')
+
+    def test_killing_blocked_output_preserves_the_inherited_descriptor_flags(self):
+        for blocking in (True, False):
+            with self.subTest(blocking=blocking), tempfile.TemporaryDirectory() as tmp, pipe_ends() as (_, writer):
+                os.set_blocking(writer, blocking)
+                fill_pipe(writer)
+                env = dict(os.environ, G32X_TEST_LOCK_DIR=tmp)
+                with observe_write([TEST_MAIN, '--cli', 'list'], 'stdout', env=env, stdout=writer,
+                                   stderr=subprocess.PIPE) as (proc, _):
+                    proc.kill()
+                    self.assertEqual(proc.wait(timeout=5), -signal.SIGKILL)
+                    self.assertEqual(os.get_blocking(writer), blocking)
+
+    def test_completed_backup_survives_a_closed_stdout(self):
+        with tempfile.TemporaryDirectory() as tmp, closed_output() as writer:
+            backup = Path(tmp) / 'backup.bin'
+            result = subprocess.run([TEST_MAIN, '--cli', 'dump', '--output', backup],
+                                    stdout=writer, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(Path(str(backup) + '.json').read_bytes())
+            self.assertTrue(report['dump_verified'])
+            self.assertTrue(report['reset_confirmed'])
+            self.assertEqual(report['sha256'], hashlib.sha256(backup.read_bytes()).hexdigest())
+
+    def test_error_diagnostic_waits_briefly_for_its_reader_after_publishing(self):
+        for drain in (True, False):
+            with self.subTest(drain=drain), tempfile.TemporaryDirectory() as tmp, pipe_ends() as (reader, writer):
+                filled = fill_pipe(writer)
+                path = Path(tmp) / 'error.json'
+                args = [TEST_MAIN, '--cli', 'list', '--report', path]
+                env = dict(os.environ, G32X_TEST_FAULT='enumeration')
+                with observe_write(args, 'stderr', env=env, stdout=subprocess.PIPE, stderr=writer) as (proc, _):
+                    report = json.loads(path.read_bytes())
+                    self.assertEqual(report['exit_code'], 3)
+                    if drain:
+                        while filled:
+                            filled -= len(os.read(reader, min(filled, 65536)))
+                    self.assertEqual(proc.wait(timeout=5), 3)
+                    if drain:
+                        os.set_blocking(reader, False)
+                        self.assertIn(report['error'].encode(), os.read(reader, 4096))
+
+    def test_status_resets_and_publishes_before_its_first_diagnostic(self):
+        with tempfile.TemporaryDirectory() as tmp, closed_output() as out, pipe_ends() as (reader, writer):
+            filled = fill_pipe(writer)
+            path = Path(tmp) / 'status.json'
+            args = [TEST_FLASH, '--cli', 'status', '--report', path]
+            with observe_write(args, 'stderr', stdout=out, stderr=writer) as (proc, _):
+                report = json.loads(path.read_bytes())
+                self.assertTrue(report['reset_confirmed'])
+                self.assertEqual(report['exit_code'], 6)
+                while filled:
+                    filled -= len(os.read(reader, min(filled, 65536)))
+                self.assertEqual(proc.wait(timeout=5), 6)
+                os.set_blocking(reader, False)
+                diagnostic = os.read(reader, 4096)
+                self.assertIn(report['error'].encode(), diagnostic)
+                self.assertIn(b'Normal mode confirmed.', diagnostic)
 
     def test_enumeration_failure_is_distinct_from_an_empty_list(self):
         for binary in (TEST_MAIN, TEST_FLASH):

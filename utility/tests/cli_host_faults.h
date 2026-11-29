@@ -33,7 +33,31 @@ static int kill_before_report_publish(int fd) {
     return -1;
 }
 
+/* Synchronize at the first write to the selected stream. A gated test can
+ * arrange a competing writer before releasing the actual syscall. */
+static int watched_stream, console_sync_fd;
+static bool gate_console_write;
+static void synchronize_console_write(int fd) {
+    if (fd != watched_stream) return;
+    test_before_console_write_fn = NULL;
+    if (gate_console_write) {
+        char reply;
+        if (write(console_sync_fd, "R", 1) != 1) return;
+        ssize_t n;
+        do { n = read(console_sync_fd, &reply, 1); } while (n < 0 && errno == EINTR);
+        if (n != 1 || reply != 'G') return;
+    }
+    (void)write(console_sync_fd, "W", 1);
+}
+
 static NSArray *configure_cli_host(NSArray *inventory) {
+    const char *sync_fd = getenv("G32X_TEST_CONSOLE_SYNC_FD");
+    if (sync_fd) {
+        console_sync_fd = atoi(sync_fd);
+        watched_stream = getenv("G32X_TEST_WATCH_STDERR") ? STDERR_FILENO : STDOUT_FILENO;
+        gate_console_write = getenv("G32X_TEST_GATE_WRITE") != NULL;
+        test_before_console_write_fn = synchronize_console_write;
+    }
     NSString *fault = NSProcessInfo.processInfo.environment[@"G32X_TEST_FAULT"];
     if ([fault isEqual:@"interrupt_after_reservation"]) test_report_reserved_fn = interrupt_after_reservation;
     if ([fault isEqual:@"interrupt_during_discovery"]) {

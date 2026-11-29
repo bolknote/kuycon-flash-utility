@@ -258,8 +258,8 @@ static NSString *report_bank_comparison(NSMutableDictionary *report, NSData *cur
         raw_total += raw_count;
         effective_total += effective_count;
         if (raw_count) {
-            [details appendFormat:@"  Bank 0x%02X  %u differing bytes, %u preserved, %u after preservation.\n",
-                                  bank, raw_count, kept, effective_count];
+            [details appendFormat:@"  Bank 0x%02X  %u differing %s, %u preserved, %u after preservation.\n",
+                                  bank, raw_count, raw_count == 1 ? "byte" : "bytes", kept, effective_count];
         } else {
             ++matching_banks;
         }
@@ -269,8 +269,9 @@ static NSString *report_bank_comparison(NSMutableDictionary *report, NSData *cur
                                    @"preserved_differing_bytes": @(raw_total - effective_total),
                                    @"effective_differing_bytes": @(effective_total)};
     return [NSString stringWithFormat:@"Raw image matches %u of %zu banks. "
-            @"%u differing bytes, %u preserved, %u after preservation.\n%@",
-            matching_banks, (size_t)banks.count, raw_total, raw_total - effective_total, effective_total, details];
+            @"%u differing %s, %u preserved, %u after preservation.\n%@",
+            matching_banks, (size_t)banks.count, raw_total, raw_total == 1 ? "byte" : "bytes",
+            raw_total - effective_total, effective_total, details];
 }
 
 static uint32_t report_plan(NSMutableDictionary *report, NSData *current, NSData *image,
@@ -308,25 +309,23 @@ static uint32_t report_plan(NSMutableDictionary *report, NSData *current, NSData
 }
 
 static bool read_confirmation(void) {
-    int fd = STDIN_FILENO;
-    int flags = make_nonblocking(fd);
-    if (flags < 0) return false;
-    char reply[sizeof("yes\n")] = {0};
-    size_t used = 0;
-    while (used < sizeof(reply) - 1 && wait_for_stdio(fd, POLLIN)) {
-        ssize_t n = read(fd, reply + used, 1);
-        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-        if (n != 1) break;
-        ++used;
-        if (reply[used - 1] == '\n') break;
-    }
-    return restore_stdio_flags(fd, flags) && !interrupted &&
-           (!strcasecmp(reply, "y\n") || !strcasecmp(reply, "yes\n"));
+    return run_console_io(false, ^bool {
+        char reply[sizeof("yes\n")] = {0};
+        size_t used = 0;
+        while (used < sizeof(reply) - 1 && !interrupted) {
+            ssize_t n = read(STDIN_FILENO, reply + used, 1);
+            if (n < 0 && retry_console_io(STDIN_FILENO, POLLIN)) continue;
+            if (n != 1) break;
+            if (reply[used++] == '\n') break;
+        }
+        return !strcasecmp(reply, "y\n") || !strcasecmp(reply, "yes\n");
+    });
 }
 
 static void flash_progress_cb(void *ctx, uint32_t sector, uint32_t done, uint32_t total) {
     const RtkFlashProfile *profile = ctx;
-    fprintf(stderr, "Verified erase unit at 0x%06X (%u / %u)\n", sector * profile->erase_size, done, total);
+    print_cli_text(STDERR_FILENO, [NSString stringWithFormat:@"Verified erase unit at 0x%06X (%u / %u)\n",
+                                   sector * profile->erase_size, done, total]);
 }
 
 static void usage(FILE *out) {
@@ -575,7 +574,8 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
     NSMutableArray<NSString *> *owned_guards = [NSMutableArray new];
     install_signal_handlers();
     if (report_path && (report_fd = reserve_report(report_path, report_partial)) < 0) {
-        fprintf(stderr, "Could not create report %s: %s\n", report_path.fileSystemRepresentation, strerror(errno));
+        print_cli_notice(STDERR_FILENO, [NSString stringWithFormat:@"Could not create report %@: %s\n",
+                                         report_path, strerror(errno)]);
         return interrupted ? 130 : 6;
     }
 
@@ -590,6 +590,7 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
         .sleep_ms = sleep_ms, .cancelled = was_cancelled});
 
     int exit_code = 3;
+    NSString *completion_message = nil;
     @try {
         check_interrupted();
         if (is_flash) print_cli_text(STDERR_FILENO, [NSString stringWithFormat:@"Backup: %@\nReport: %@\n", backup_path, report_path]);
@@ -634,14 +635,13 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
             NSString *plan_summary;
             uint32_t changed = report_plan(report, cur, fw_image, merged, unit, &plan_summary);
             check_interrupted();
-            NSString *summary = [NSString stringWithFormat:@"%@Offline plan: %u / %u sectors differ; merged SHA-256: %@\n",
-                                 plan_summary, changed, (uint32_t)(cur.length / RTK_FLASH_SECTOR_SIZE), merged_hash];
-            if (!print_cli_text(STDOUT_FILENO, summary)) { exit_code = 6; @throw @"Could not write the offline plan to stdout."; }
-            check_interrupted();
-            report[@"offline_plan"] = @YES;
             report[@"current_sha256"] = current_hash;
             report[@"merged_sha256"] = merged_hash;
             report[@"flash_modified"] = @NO;
+            NSString *summary = [NSString stringWithFormat:@"%@Offline plan: %u / %u sectors differ; merged SHA-256: %@\n",
+                                 plan_summary, changed, (uint32_t)(cur.length / RTK_FLASH_SECTOR_SIZE), merged_hash];
+            require_stdout(summary, @"Could not write the offline plan to stdout.", &exit_code);
+            report[@"offline_plan"] = @YES;
             exit_code = 0;
         } else {
             if (!load_api()) @throw @"IOAVService API unavailable. This version requires Apple Silicon.";
@@ -719,7 +719,7 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                         if (session.reset_attempted) exit_code = 7;
                         @throw [NSString stringWithUTF8String:session.error];
                     }
-                    puts("Controller restarted; ISP bit cleared.");
+                    completion_message = @"Controller restarted; ISP bit cleared.\n";
                     exit_code = 0;
                 } else {
                     exit_code = 4;
@@ -759,27 +759,29 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                     }
 
                     if (is_status) {
-                        printf("JEDEC: %02X %02X %02X (%s, %u bytes), REMS=%02X %02X, RES=%02X, SR1=%02X",
-                               chip.jedec[0], chip.jedec[1], chip.jedec[2], chip.family, chip.capacity,
-                               probe.rems[0], probe.rems[1], probe.res, st.sr1);
-                        if (st.has_sr2) printf(", SR2=%02X", st.sr2);
-                        if (st.has_sr3) printf(", SR3=%02X", st.sr3);
-                        if (probe.has_scur) printf(", SCUR=%02X", probe.scur);
+                        NSMutableString *out = [NSMutableString stringWithFormat:
+                            @"JEDEC: %02X %02X %02X (%s, %u bytes), REMS=%02X %02X, RES=%02X, SR1=%02X",
+                            chip.jedec[0], chip.jedec[1], chip.jedec[2], chip.family, chip.capacity,
+                            probe.rems[0], probe.rems[1], probe.res, st.sr1];
+                        if (st.has_sr2) [out appendFormat:@", SR2=%02X", st.sr2];
+                        if (st.has_sr3) [out appendFormat:@", SR3=%02X", st.sr3];
+                        if (probe.has_scur) [out appendFormat:@", SCUR=%02X", probe.scur];
                         if (probe.sfdp.supported) {
-                            printf(", SFDP=%u.%u (density=%u, 4KiB_0x20=%s, tables=%zu)\n",
-                                   probe.sfdp.major_rev, probe.sfdp.minor_rev,
-                                   probe.sfdp.density_bytes,
-                                   probe.sfdp.erase_4k_20_confirmed ? "yes" : "no",
-                                   probe.sfdp.table_count);
+                            [out appendFormat:@", SFDP=%u.%u (density=%u, 4KiB_0x20=%s, tables=%zu)\n",
+                                probe.sfdp.major_rev, probe.sfdp.minor_rev,
+                                probe.sfdp.density_bytes,
+                                probe.sfdp.erase_4k_20_confirmed ? "yes" : "no",
+                                probe.sfdp.table_count];
                             for (size_t i = 1; i < probe.sfdp.table_count; ++i) {
                                 const RtkSfdpTable *t = &probe.sfdp.tables[i];
-                                printf("SFDP table[%zu]: id=0x%02X rev=%u.%u offset=0x%06X dwords=%u data=%s\n",
-                                       i, t->id_lsb, t->major_rev, t->minor_rev, t->offset, t->dwords,
-                                       hex_data(t->raw_data, t->raw_data_len).UTF8String);
+                                [out appendFormat:@"SFDP table[%zu]: id=0x%02X rev=%u.%u offset=0x%06X dwords=%u data=%@\n",
+                                    i, t->id_lsb, t->major_rev, t->minor_rev, t->offset, t->dwords,
+                                    hex_data(t->raw_data, t->raw_data_len)];
                             }
                         } else {
-                            puts(", SFDP=none");
+                            [out appendString:@", SFDP=none\n"];
                         }
+                        require_stdout(out, @"Could not write status output to stdout.", &exit_code);
                         exit_code = 0;
                     } else {
                         if (fw_image.length != chip.capacity)
@@ -799,7 +801,8 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                             @throw @"Uniform flash sample. Cannot verify the backup read path.";
                         /* Read full current flash (and verify with second pass before flashing). */
                         if (is_flash)
-                            fprintf(stderr, "Reading the full %u-byte backup in block and bytewise passes.\n", chip.capacity);
+                            print_cli_text(STDERR_FILENO, [NSString stringWithFormat:
+                                @"Reading the full %u-byte backup in block and bytewise passes.\n", chip.capacity]);
                         NSMutableData *current = [NSMutableData dataWithLength:chip.capacity];
                         if (!current) { exit_code = 6; @throw @"Out of memory allocating flash buffer."; }
                         MemSink cur_sink = {current.mutableBytes, chip.capacity, 0};
@@ -835,9 +838,8 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                             }
                             report[@"backup_verified"] = @YES;
                             report[@"backup_sha256"] = cur_sha;
-                            if (!print_cli_text(STDOUT_FILENO, [NSString stringWithFormat:@"Verified backup saved: %@\n", backup_path])) {
-                                exit_code = 6; @throw @"Could not print the backup path.";
-                            }
+                            require_stdout([NSString stringWithFormat:@"Verified backup saved: %@\n", backup_path],
+                                           @"Could not print the backup path.", &exit_code);
                         }
 
                         NSMutableData *merged = [fw_image mutableCopy];
@@ -849,18 +851,18 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                         NSString *plan_summary;
                         uint32_t changed = report_plan(report, current, fw_image, merged, unit, &plan_summary);
                         report[@"merged_sha256"] = merged_sha;
-                        if (!print_cli_text(STDOUT_FILENO, plan_summary)) { exit_code = 6; @throw @"Could not write the plan to stdout."; }
+                        if (is_plan) report[@"flash_modified"] = @NO;
+                        require_stdout(plan_summary, @"Could not write the plan to stdout.", &exit_code);
 
                         if (is_plan) {
-                            report[@"flash_modified"] = @NO;
                             NSString *result = [NSString stringWithFormat:@"Live plan: %u / %u sectors differ; merged SHA-256: %@\n",
                                                 changed, chip.capacity / RTK_FLASH_SECTOR_SIZE, merged_sha];
-                            if (!print_cli_text(STDOUT_FILENO, result)) { exit_code = 6; @throw @"Could not write the plan to stdout."; }
+                            require_stdout(result, @"Could not write the plan to stdout.", &exit_code);
                             exit_code = 0;
                         } else if (changed == 0) {
                             report[@"flash_modified"] = @NO;
                             report[@"final_verify_matched"] = @YES;
-                            puts("Flash already matches target image; 0 sectors modified.");
+                            completion_message = @"Flash already matches target image; 0 sectors modified.\n";
                             exit_code = 0;
                         } else {
                             if (!profile) {
@@ -923,8 +925,9 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
 
                             if (rtk_flash_protect(&session))
                                 @throw [NSString stringWithUTF8String:session.error];
-                            printf("Flash complete and verified (%u sectors updated).\nSHA-256: %s\n",
-                                   stats.sectors_verified, merged_sha.UTF8String);
+                            completion_message = [NSString stringWithFormat:
+                                @"Flash complete and verified (%u sectors updated).\nSHA-256: %@\n",
+                                stats.sectors_verified, merged_sha];
                             exit_code = 0;
                         }
                     }
@@ -935,22 +938,15 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
         NSString *text = [reason isKindOfClass:[NSString class]] ? reason : [reason description];
         if ((is_list || offline_plan) && interrupted) text = @"Interrupted.";
         report[@"error"] = text;
-        print_cli_text(STDERR_FILENO, [NSString stringWithFormat:@"Error: %@\n", text]);
     } @finally {
         bool interrupted_before_cleanup = (interrupted != 0);
         if (interrupted_before_cleanup && (is_list || offline_plan) && !exit_code) {
             exit_code = 130;
             report[@"error"] = @"Interrupted.";
         }
-        if (session.entry_attempted && (!session.reset_confirmed || session.protection_pending)) {
-            fprintf(stderr, "Finishing ISP session…\n");
-            if (rtk_flash_finish(&session)) {
-                report[@"cleanup_error"] = [NSString stringWithUTF8String:session.cleanup_error];
-                fprintf(stderr, "%s\n", session.cleanup_error);
-                exit_code = 7;
-            } else {
-                fprintf(stderr, "Normal mode confirmed.\n");
-            }
+        if (session.entry_attempted && (!session.reset_confirmed || session.protection_pending) && rtk_flash_finish(&session)) {
+            report[@"cleanup_error"] = [NSString stringWithUTF8String:session.cleanup_error];
+            exit_code = 7;
         }
         report[@"entry_attempted"] = @(session.entry_attempted);
         report[@"reset_attempted"] = @(session.reset_attempted);
@@ -990,10 +986,12 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
         report[@"exit_code"] = @(exit_code);
         report[@"finished_utc"] = utc_now();
         if (report_fd >= 0 && !finish_report(report_fd, report_partial, report_path, report)) {
-            fprintf(stderr, "Could not finalize JSON report.\n");
+            print_cli_notice(STDERR_FILENO, @"Could not finalize JSON report.\n");
             if (!exit_code) exit_code = 6;
         }
     }
+    print_session_diagnostics(report);
+    if (completion_message) print_cli_notice(STDOUT_FILENO, completion_message);
     return exit_code;
 }}
 

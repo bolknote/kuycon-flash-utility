@@ -8,14 +8,13 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "cli_stdio.h"
 #include "host_safety.h"
 #include "rtk_fifo.h"
 #include "sfdp_report.h"
@@ -33,7 +32,6 @@ static AVEdid av_edid;
 #endif
 static AVRead av_read;
 static AVWrite av_write;
-static volatile sig_atomic_t interrupted;
 
 #ifdef G32X_TESTING
 static bool (*test_load_api_fn)(void);
@@ -49,76 +47,7 @@ static int (*test_link_fn)(const char *, const char *);
 static int (*test_unlink_fn)(const char *);
 static int (*test_report_fsync_fn)(int);
 static void (*test_report_reserved_fn)(void);
-static bool test_skip_sigaction;
 #endif
-
-static void stop_signal(int sig) { (void)sig; interrupted = 1; }
-
-static void install_signal_handlers(void) {
-#ifdef G32X_TESTING
-    if (test_skip_sigaction) return;
-#endif
-    struct sigaction action = {0};
-    action.sa_handler = stop_signal;
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGINT, &action, NULL);
-    sigaction(SIGTERM, &action, NULL);
-    sigaction(SIGHUP, &action, NULL);
-}
-
-static void check_interrupted(void) {
-    if (interrupted) @throw @"Interrupted.";
-}
-
-/* A signal may arrive just before poll, or on another thread. Recheck the
- * flag on a bounded interval even when the descriptor never becomes ready. */
-static bool wait_for_stdio(int fd, short events) {
-    struct pollfd p = {.fd = fd, .events = events};
-    while (!interrupted) {
-        int rc = poll(&p, 1, 100);
-        if (rc > 0) return !interrupted && !(p.revents & POLLNVAL);
-        if (rc < 0 && errno != EINTR) break;
-    }
-    return false;
-}
-
-static int make_nonblocking(int fd) {
-    int flags = fcntl(fd, F_GETFL);
-    if (flags < 0 || (!(flags & O_NONBLOCK) && fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0))
-        return -1;
-    return flags;
-}
-
-static bool restore_stdio_flags(int fd, int flags) {
-    return (flags & O_NONBLOCK) || fcntl(fd, F_SETFL, flags) == 0;
-}
-
-/* Console output can be abandoned on cancellation. The durable backup and
- * report writers deliberately finish their writes even after a signal. */
-static bool write_cli_output(int fd, NSData *data) {
-    struct sigaction ignore = {.sa_handler = SIG_IGN}, previous;
-    sigemptyset(&ignore.sa_mask);
-    if (!data || sigaction(SIGPIPE, &ignore, &previous)) return false;
-    int flags = make_nonblocking(fd);
-    const uint8_t *p = data.bytes;
-    size_t left = data.length;
-    while (flags >= 0 && left) {
-        ssize_t n = write(fd, p, left);
-        if (n > 0) {
-            left -= (size_t)n;
-            p += n;
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (!wait_for_stdio(fd, POLLOUT)) break;
-        } else if (n >= 0 || errno != EINTR) break;
-        if (interrupted) break;
-    }
-    bool restored = flags >= 0 && restore_stdio_flags(fd, flags);
-    return sigaction(SIGPIPE, &previous, NULL) == 0 && restored && !left;
-}
-
-static bool print_cli_text(int fd, NSString *message) {
-    return write_cli_output(fd, [message dataUsingEncoding:NSUTF8StringEncoding]);
-}
 
 static uint64_t milliseconds(void *context) {
 #ifdef G32X_TESTING
@@ -317,13 +246,13 @@ static bool finish_report(int fd, NSString *partial, NSString *path, NSDictionar
     if (temp_fd >= 0 && save_report_stage(temp_fd, temp, report, &payload)) {
         if (names_file(partial, &reservation) && !publish_file(temp, path, nil)) {
             if (names_file(partial, &reservation) && unlink(partial.fileSystemRepresentation))
-                fprintf(stderr, "Report published. Could not remove %s\n", partial.fileSystemRepresentation);
+                print_cli_notice(STDERR_FILENO, [NSString stringWithFormat:@"Report published. Could not remove %@\n", partial]);
             return true;
         }
         if (names_file(temp, &payload)) unlink(temp.fileSystemRepresentation);
     }
     if (names_file(partial, &reservation))
-        fprintf(stderr, "Report retained at %s\n", partial.fileSystemRepresentation);
+        print_cli_notice(STDERR_FILENO, [NSString stringWithFormat:@"Report retained at %@\n", partial]);
     return false;
 }
 
@@ -332,7 +261,7 @@ static bool print_display_list(NSArray *inventory) {
                             options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:NULL] mutableCopy];
     [json appendBytes:"\n" length:1];
     check_interrupted();
-    return write_cli_output(STDOUT_FILENO, json);
+    return write_cli_output(STDOUT_FILENO, json, false);
 }
 
 static bool load_api(void) {

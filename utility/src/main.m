@@ -64,8 +64,8 @@ static int dump_sink(void *context, uint32_t offset, const uint8_t *data, size_t
     s->done += (uint32_t)length;
     uint64_t now = milliseconds(NULL);
     if (now - s->last_progress >= 1000 || s->done == s->capacity) {
-        fprintf(stderr, "Reading pass %u/2: %u / %u bytes (%.1f%%)\n", s->pass, s->done,
-                s->capacity, 100.0 * s->done / s->capacity);
+        print_cli_text(STDERR_FILENO, [NSString stringWithFormat:@"Reading pass %u/2: %u / %u bytes (%.1f%%)\n",
+                                      s->pass, s->done, s->capacity, 100.0 * s->done / s->capacity]);
         s->last_progress = now;
     }
     return 0;
@@ -170,7 +170,8 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
     FILE *trace = NULL;
     install_signal_handlers();
     if (report_path && (report_fd = reserve_report(report_path, report_partial)) < 0) {
-        fprintf(stderr, "Could not create report %s: %s\n", report_path.fileSystemRepresentation, strerror(errno));
+        print_cli_notice(STDERR_FILENO, [NSString stringWithFormat:@"Could not create report %@: %s\n",
+                                         report_path, strerror(errno)]);
         return interrupted ? 130 : 6;
     }
     NSMutableDictionary *report = [@{@"tool_version": @"0.1", @"command": command, @"started_utc": utc_now(),
@@ -181,6 +182,7 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
     rtk_init(&session, (RtkIO){.context = &native, .read = native_read, .write = native_write,
                     .now_ms = milliseconds, .sleep_ms = sleep_ms, .cancelled = was_cancelled});
     int exit_code = 3;
+    NSString *completion_message = nil;
     @try {
         check_interrupted();
         if (is_dump) print_cli_text(STDERR_FILENO, [NSString stringWithFormat:@"Backup: %@\nReport: %@\n", output, report_path]);
@@ -209,7 +211,8 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
             report[@"display"] = target;
             if (![command isEqualToString:@"probe"] && ![target[@"registry_path"] length])
                 @throw @"A stable connector path is required to reconnect after a reset.";
-            fprintf(stderr, "Display: %s, service %s\n", [target[@"name"] UTF8String], [target[@"service_id"] UTF8String]);
+            print_cli_text(STDERR_FILENO, [NSString stringWithFormat:@"Display: %@, service %@\n",
+                                           target[@"name"], target[@"service_id"]]);
             NSString *lock_key = [target[@"registry_path"] length] ? target[@"registry_path"] : target[@"edid_sha256"];
             NSString *lock_hash = sha_data([lock_key dataUsingEncoding:NSUTF8StringEncoding]);
             lock_fd = acquire_display_lock([lock_hash substringToIndex:16]);
@@ -249,17 +252,19 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                 report[@"mode_register"] = @(mode);
                 report[@"isp_already_active"] = ((mode & 0x80) != 0 ? @YES : @NO);
                 report[@"isp_entry_tested"] = @NO;
-                printf("Address 0x4A responds; register 6F = %02X. ISP was not entered.\n", mode);
+                require_stdout([NSString stringWithFormat:@"Address 0x4A responds; register 6F = %02X. ISP was not entered.\n", mode],
+                               @"Could not write the probe result to stdout.", &exit_code);
                 exit_code = 0;
             } else if ([command isEqualToString:@"recover"]) {
                 if (rtk_recover(&session)) {
                     if (session.reset_attempted) exit_code = 7;
                     @throw [NSString stringWithUTF8String:session.error];
                 }
-                puts("Controller restarted; ISP bit cleared."); exit_code = 0;
+                completion_message = @"Controller restarted; ISP bit cleared.\n";
+                exit_code = 0;
             } else {
                 exit_code = 4;
-                fprintf(stderr, "Entering ISP for reading. The monitor will restart on completion.\n");
+                print_cli_text(STDERR_FILENO, @"Entering ISP for reading. The monitor will restart on completion.\n");
                 if (rtk_enter(&session)) @throw [NSString stringWithUTF8String:session.error];
                 RtkFlash flash;
                 if (rtk_identify(&session, &flash)) @throw [NSString stringWithUTF8String:session.error];
@@ -267,13 +272,14 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                 report[@"capacity_bytes"] = @(flash.capacity);
                 report[@"capacity_known"] = (flash.capacity != 0 ? @YES : @NO);
                 if (flash.family) report[@"flash_family"] = [NSString stringWithUTF8String:flash.family];
-                if (flash.capacity)
-                    printf("JEDEC ID: %02X %02X %02X; capacity: %u bytes\n", flash.jedec[0], flash.jedec[1], flash.jedec[2], flash.capacity);
-                else
-                    printf("JEDEC ID: %02X %02X %02X; capacity unknown\n", flash.jedec[0], flash.jedec[1], flash.jedec[2]);
-                fflush(stdout);
-                if (!is_dump) exit_code = 0;
-                else {
+                NSString *id_line = flash.capacity
+                    ? [NSString stringWithFormat:@"JEDEC ID: %02X %02X %02X; capacity: %u bytes\n", flash.jedec[0], flash.jedec[1], flash.jedec[2], flash.capacity]
+                    : [NSString stringWithFormat:@"JEDEC ID: %02X %02X %02X; capacity unknown\n", flash.jedec[0], flash.jedec[1], flash.jedec[2]];
+                if (!is_dump) {
+                    require_stdout(id_line, @"Could not write the flash ID to stdout.", &exit_code);
+                    exit_code = 0;
+                } else {
+                    print_cli_text(STDOUT_FILENO, id_line);
                     if (!flash.capacity || flash.capacity < 0x200000)
                         @throw @"Capacity not verified for this G32X flash ID. ID recorded; skipping the assumed 2 MiB read.";
                     RtkSfdpInfo sf = {0};
@@ -310,7 +316,7 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                     bool bytewise = chunk == 1 || reference_chunk == 1;
                     report[@"backup_read_chunks"] = @[@(chunk), @(reference_chunk)];
                     report[@"backup_verification_method"] = bytewise ? @"bytewise_and_block" : @"two_block_sizes";
-                    if (!bytewise) fprintf(stderr, "Fast capture uses two block sizes. Both reads can share a FIFO error.\n");
+                    if (!bytewise) print_cli_text(STDERR_FILENO, @"Fast capture uses two block sizes. Both reads can share a FIFO error.\n");
                     for (unsigned pass = 1; pass <= 2; ++pass) {
                         sink.pass = pass; sink.done = 0; sink.file_error = false; sink.error[0] = 0; sink.last_progress = milliseconds(NULL);
                         CC_SHA256_Init(&sink.hash);
@@ -351,8 +357,8 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                     }
                     report[@"dump_file"] = output;
                     report[@"dump_verified"] = @(bytewise);
-                    printf("%s saved: %s\nSHA-256: %s\n", bytewise ? "Verified backup" : "Fast capture",
-                           output.fileSystemRepresentation, first_hash.UTF8String);
+                    completion_message = [NSString stringWithFormat:@"%s saved: %@\nSHA-256: %@\n",
+                                          bytewise ? "Verified backup" : "Fast capture", output, first_hash];
                     exit_code = 0;
                 }
             }
@@ -361,20 +367,15 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
         NSString *text = [reason isKindOfClass:[NSString class]] ? reason : [reason description];
         if (is_list && interrupted) text = @"Interrupted.";
         report[@"error"] = text;
-        print_cli_text(STDERR_FILENO, [NSString stringWithFormat:@"Error: %@\n", text]);
     } @finally {
         const bool interrupted_before_cleanup = interrupted != 0;
         if (interrupted_before_cleanup && is_list && !exit_code) {
             exit_code = 130;
             report[@"error"] = @"Interrupted.";
         }
-        if (session.entry_attempted && !session.reset_confirmed) {
-            fprintf(stderr, "Leaving ISP: restarting the controller…\n");
-            if (rtk_finish(&session)) {
-                report[@"cleanup_error"] = [NSString stringWithUTF8String:session.cleanup_error];
-                fprintf(stderr, "%s\n", session.cleanup_error);
-                exit_code = 7;
-            } else fprintf(stderr, "Normal mode confirmed.\n");
+        if (session.entry_attempted && !session.reset_confirmed && rtk_finish(&session)) {
+            report[@"cleanup_error"] = [NSString stringWithUTF8String:session.cleanup_error];
+            exit_code = 7;
         }
         report[@"entry_attempted"] = @(session.entry_attempted);
         report[@"entered_mode"] = @(session.entered_mode);
@@ -403,10 +404,12 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
         report[@"exit_code"] = @(exit_code);
         report[@"finished_utc"] = utc_now();
         if (report_fd >= 0 && !finish_report(report_fd, report_partial, report_path, report)) {
-            fprintf(stderr, "Could not finalize the JSON report.\n");
+            print_cli_notice(STDERR_FILENO, @"Could not finalize the JSON report.\n");
             if (!exit_code) exit_code = 6;
         }
     }
+    print_session_diagnostics(report);
+    if (completion_message) print_cli_notice(STDOUT_FILENO, completion_message);
     return exit_code;
 }}
 

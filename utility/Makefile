@@ -39,6 +39,7 @@ $(BUILD)/test_flash_main: tests/test_flash_main.m tests/g32x_sfdp_fixture.h src/
 	$(CC) $(CFLAGS) $(SANFLAGS) $(FRAMEWORKS) -DG32X_TESTING -Isrc -Itests tests/test_flash_main.m src/rtk_flash.c src/rtk_sfdp.c -o $@
 
 $(BUILD)/test_main $(BUILD)/test_flash_main: tests/cli_host_faults.h
+$(BUILD)/g32x-dump $(BUILD)/g32x-flash $(BUILD)/test_main $(BUILD)/test_flash_main: src/cli_stdio.h
 $(BUILD)/rtk_read.o $(BUILD)/rtk_flash.o $(BUILD)/test_core $(BUILD)/test_flash $(BUILD)/test_main $(BUILD)/test_flash_main: src/rtk_fifo.h
 
 test: $(BUILD)/g32x-dump $(BUILD)/g32x-flash $(BUILD)/test_core $(BUILD)/test_main $(BUILD)/test_flash $(BUILD)/test_flash_main
@@ -64,7 +65,7 @@ coverage: $(BUILD)/g32x-dump $(BUILD)/g32x-flash
 		-object $(BUILD)/cov/test_flash -object $(BUILD)/cov/test_flash_main \
 		-instr-profile=$(BUILD)/cov/merged.profdata \
 		src/rtk_read.c src/rtk_sfdp.c src/main.m src/rtk_flash.c src/flash_main.m \
-		src/host_safety.h src/sfdp_report.h src/ioav_host.h src/rtk_fifo.h
+		src/host_safety.h src/sfdp_report.h src/ioav_host.h src/cli_stdio.h src/rtk_fifo.h
 
 clean:
 	rm -rf $(BUILD)

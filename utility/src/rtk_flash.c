@@ -179,6 +179,8 @@ static int wait_bits_ex(RtkFlashSession *s, uint8_t reg, uint8_t mask,
             return -1;
         if (v == 0xff)
             return fail(s, "Register %02X returned FF; not a valid completion.", reg);
+        if (reg == 0x6f && s->entered && !(v & 0x80))
+            return fail(s, "ISP mode lost while waiting for the controller (6F=%02X).", v);
         if ((v & mask) == wanted) {
             if (matched) *matched = v;
             return 0;
@@ -650,6 +652,8 @@ static int unlock_winbond_sector(RtkFlashSession *s, uint32_t addr) {
 
 int rtk_flash_protect(RtkFlashSession *s) {
     if (!s->protection_pending) return 0;
+    /* The page engine may have reported mode loss before its first launch. */
+    if (wait_bits_ex(s, 0x6f, 0x80, 0x80, 0, true, NULL)) return -1;
     bool prev_atomic = s->in_atomic_op;
     s->in_atomic_op = true;
     RtkFlashStatus actual;
@@ -728,9 +732,9 @@ int rtk_flash_program_page(RtkFlashSession *s, uint32_t addr,
     bool prev_atomic = s->in_atomic_op;
     s->in_atomic_op = true;
     int rc = 0;
-    if (write_checked(s, 0x6d, 0x02)) { s->in_atomic_op = prev_atomic; return -1; }
 
     size_t done = 0;
+    bool opcode_set = false;
     while (done < length) {
         uint32_t cur = addr + (uint32_t)done;
         size_t page_rem = RTK_FLASH_PAGE_SIZE - (cur & (RTK_FLASH_PAGE_SIZE - 1u));
@@ -752,6 +756,7 @@ int rtk_flash_program_page(RtkFlashSession *s, uint32_t addr,
          * FIFO transfer. Finish the previous program before changing either. */
         uint8_t mode;
         if (wait_bits_ex(s, 0x6f, 0x20, 0x00, 5000, true, NULL) ||
+            (!opcode_set && write_checked(s, 0x6d, 0x02)) ||
             write_checked(s, 0x71, (uint8_t)(n - 1u)) ||
             write_checked(s, 0x64, (uint8_t)(cur >> 16)) ||
             write_checked(s, 0x65, (uint8_t)(cur >> 8)) ||
@@ -762,10 +767,7 @@ int rtk_flash_program_page(RtkFlashSession *s, uint32_t addr,
             rc = -1;
             break;
         }
-        if (!(mode & 0x80)) {
-            rc = fail(s, "ISP mode lost during page program (6F=%02X).", mode);
-            break;
-        }
+        opcode_set = true;
         mark_array_write(s, cur);
         if (write_checked(s, 0x6f, (uint8_t)(mode | 0x20)) ||
             wait_bits_ex(s, 0x6f, 0x20, 0x00, 5000, true, NULL)) {
