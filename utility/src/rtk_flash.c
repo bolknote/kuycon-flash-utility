@@ -1,4 +1,5 @@
 #include "rtk_flash.h"
+#include "rtk_fifo.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -112,16 +113,17 @@ static int write_checked(RtkFlashSession *s, uint8_t reg, uint8_t value) {
                 break;
         }
     } else if (s->cleaning_up && s->entered && s->write_enabled) {
-        /* Allow re-protection commands during cleanup even after cancellation. */
+        /* Allow JEDEC identity validation and re-protection during cleanup. */
         switch (reg) {
             case 0x60:
-                allowed = value == 0x42 || value == 0x43 || value == 0x68 || value == 0x69 ||
+                allowed = value == 0x46 || value == 0x47 || value == 0x42 || value == 0x43 ||
+                          value == 0x68 || value == 0x69 ||
                           value == 0x70 || value == 0x71 ||
                           value == 0x20 || value == 0x21 || value == 0x78 || value == 0x79 ||
                           value == 0x5a || value == 0x5b;
                 break;
             case 0x61:
-                allowed = value == 0x05 || value == 0x35 || value == 0x15 ||
+                allowed = value == 0x9f || value == 0x05 || value == 0x35 || value == 0x15 ||
                           value == 0x01 || value == 0x04 ||
                           value == 0x36 || value == 0x3d || value == 0xff;
                 break;
@@ -422,6 +424,8 @@ int rtk_flash_resolve_profile(RtkFlashSession *s, const RtkFlashProbeInfo *probe
     s->chip.has_sr2 = false;
     s->chip.has_sr3 = false;
     const RtkSfdpInfo *sf = &probe->sfdp;
+    const char *capacity_error = rtk_sfdp_capacity_error(sf, s->chip.capacity);
+    if (capacity_error) return fail(s, "%s", capacity_error);
     bool recognized = matches_g32x_macronix(&s->chip, probe);
     if (marked) {
         if (!rtk_flash_marking_fits(marked, sf, s->chip.capacity))
@@ -560,8 +564,7 @@ int rtk_flash_read_region(RtkFlashSession *s, uint32_t offset, uint32_t length,
         uint8_t dummy;
         if (read_reg(s, 0x70, &dummy)) return -1;
         for (uint32_t n = 0; n < count;) {
-            size_t amount = count - n;
-            if (amount > chunk) amount = chunk;
+            size_t amount = rtk_fifo_chunk(count - n, chunk);
             if (read_bytes(s, 0x70, data, amount)) return -1;
             if (sink(context, offset + done + n, data, amount))
                 return fail(s, "Read consumer failed at offset %06X.", offset + done + n);
@@ -827,12 +830,16 @@ static int verify_bytes(void *ctx, uint32_t offset, const uint8_t *data, size_t 
     return 0;
 }
 
+enum { READBACK_MISMATCH = -2 };
+
 static int verify_range(RtkFlashSession *s, const uint8_t *image, uint32_t addr,
                         uint32_t len, size_t chunk) {
     Verify v = {image, addr, addr + len, UINT32_MAX};
     int rc = rtk_flash_read_region(s, addr, len, chunk, verify_bytes, &v);
-    if (v.mismatch != UINT32_MAX)
-        return fail(s, "Flash verification mismatch at 0x%06X.", v.mismatch);
+    if (v.mismatch != UINT32_MAX) {
+        fail(s, "Flash verification mismatch at 0x%06X.", v.mismatch);
+        return READBACK_MISMATCH;
+    }
     if (!rc && v.next != v.end) return fail(s, "Incomplete flash verification.");
     return rc;
 }
@@ -860,7 +867,9 @@ static int replace_unit(RtkFlashSession *s, const uint8_t *image, uint32_t addr,
         ++stats->pages_programmed;
     }
     ++stats->sectors_programmed;
-    if (verify_range(s, image, addr, unit, read_chunk) || restore_sector_lock(s)) return -1;
+    int rc = verify_range(s, image, addr, unit, read_chunk);
+    if (rc) return rc;
+    if (restore_sector_lock(s)) return -1;
     ++stats->sectors_verified;
     return 0;
 }
@@ -891,6 +900,15 @@ int rtk_flash_write_diff(RtkFlashSession *s, const uint8_t *current, const uint8
     return rtk_flash_verify_image(s, target, capacity, read_chunk);
 }
 
+static int check_recovery_device(RtkFlashSession *s) {
+    uint8_t mode, id[3];
+    if (rtk_flash_probe(s, &mode)) return -1;
+    if (!(mode & 0x80)) return fail(s, "ISP is unavailable for recovery.");
+    if (wait_for_flash_idle(s) || read_id_once(s, id)) return -1;
+    if (memcmp(id, s->chip.jedec, sizeof(id))) return fail(s, "Flash identity changed during recovery.");
+    return 0;
+}
+
 int rtk_flash_rollback(RtkFlashSession *s, const uint8_t *original, uint32_t capacity,
                        size_t read_chunk, size_t write_chunk) {
     if (!s->image_unverified || !original || !s->chip.profile || !s->unlocked ||
@@ -899,21 +917,24 @@ int rtk_flash_rollback(RtkFlashSession *s, const uint8_t *original, uint32_t cap
         return fail(s, "Invalid rollback session.");
     bool atomic = s->in_atomic_op;
     s->in_atomic_op = true;
-    uint8_t mode;
-    int rc = rtk_flash_probe(s, &mode);
-    if (!rc && !(mode & 0x80)) rc = fail(s, "ISP is unavailable for rollback.");
-    if (!rc) rc = wait_for_flash_idle(s);
-    if (!rc) {
-        uint8_t id[3];
-        rc = read_id_once(s, id);
-        if (!rc && memcmp(id, s->chip.jedec, 3)) rc = fail(s, "Flash identity changed before rollback.");
-    }
+    int rc = check_recovery_device(s);
+    s->rollback_mismatched_units = 0;
     uint32_t unit = s->chip.profile->erase_size;
     RtkFlashStats stats = {0};
     for (uint32_t i = 0; !rc && i < capacity / unit; ++i) {
-        if (s->touched_units[i / 8] & (1u << (i % 8)))
-            rc = replace_unit(s, original, i * unit, read_chunk, write_chunk, &stats);
+        if (!(s->touched_units[i / 8] & (1u << (i % 8)))) continue;
+        rc = replace_unit(s, original, i * unit, read_chunk, write_chunk, &stats);
+        if (rc == READBACK_MISMATCH) {
+            if (s->rollback_mismatched_units++ == 0) s->rollback_first_mismatch_unit = i * unit;
+            /* A completed data read exposed a local mismatch. Re-establish
+             * identity, idle engines and protection before touching another unit. */
+            rc = check_recovery_device(s);
+            if (!rc) rc = restore_sector_lock(s);
+        }
     }
+    if (!rc && s->rollback_mismatched_units)
+        rc = fail(s, "Rollback verification mismatch in %u erase unit(s), first at 0x%06X.",
+                  s->rollback_mismatched_units, s->rollback_first_mismatch_unit);
     if (!rc) rc = rtk_flash_verify_image(s, original, capacity, read_chunk);
     s->in_atomic_op = atomic;
     return rc;
@@ -976,7 +997,9 @@ int rtk_flash_finish(RtkFlashSession *s) {
     s->cleaning_up = true;
     int protect_rc = 0;
     if (s->protection_pending) {
-        if (rtk_flash_protect(s)) {
+        /* A failed rollback may have lost the controller or seen another chip.
+         * Check the original device before replaying its protection settings. */
+        if ((s->image_unverified && check_recovery_device(s)) || rtk_flash_protect(s)) {
             protect_rc = -1;
             snprintf(s->cleanup_error, sizeof(s->cleanup_error), "Protect failed: %s", s->error);
         }

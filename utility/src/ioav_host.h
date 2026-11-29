@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "host_safety.h"
+#include "rtk_fifo.h"
 #include "sfdp_report.h"
 
 #define G32X_ISP_ADDRESS 0x4au
@@ -45,6 +46,7 @@ static IOReturn (*test_pm_release_fn)(IOPMAssertionID);
 static int (*test_renamex_np_fn)(const char *, const char *, unsigned int);
 static int (*test_link_fn)(const char *, const char *);
 static int (*test_unlink_fn)(const char *);
+static int (*test_report_fsync_fn)(int);
 static bool test_skip_sigaction;
 #endif
 
@@ -182,6 +184,51 @@ static int publish_file(NSString *partial, NSString *output, NSMutableDictionary
     return 0;
 }
 
+/* Reserve the staging name before ISP entry. Readers of the final path see
+ * either no report or the complete, synced JSON. Both names are exclusive. */
+static int reserve_report(NSString *path, NSString *partial) {
+    int fd = reserve_file(partial);
+    if (fd < 0) return -1;
+    struct stat st;
+    int error = lstat(path.fileSystemRepresentation, &st) == 0 ? EEXIST : errno;
+    if (error == ENOENT) return fd;
+    close_partial_file(fd, partial);
+    errno = error;
+    return -1;
+}
+
+static bool finish_report(int fd, NSString *partial, NSString *path, NSDictionary *report) {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:report
+                        options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:NULL];
+    bool ready = json && !write_all(fd, json.bytes, json.length) && !write_all(fd, "\n", 1);
+    if (ready) {
+#ifdef G32X_TESTING
+        ready = (test_report_fsync_fn ? test_report_fsync_fn(fd) : fsync(fd)) == 0;
+#else
+        ready = fsync(fd) == 0;
+#endif
+    }
+    struct stat opened, named;
+    bool own_stage = !fstat(fd, &opened) && !lstat(partial.fileSystemRepresentation, &named) &&
+                     opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+    if (close(fd)) ready = false;
+    if (!own_stage) return false;
+    if (ready && !publish_file(partial, path, nil)) return true;
+    unlink(partial.fileSystemRepresentation);
+    return false;
+}
+
+static bool print_display_list(NSArray *inventory) {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:inventory
+                        options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:NULL];
+    struct sigaction ignore = {.sa_handler = SIG_IGN}, previous;
+    sigemptyset(&ignore.sa_mask);
+    if (!json || sigaction(SIGPIPE, &ignore, &previous)) return false;
+    bool ok = !write_all(STDOUT_FILENO, json.bytes, json.length) && !write_all(STDOUT_FILENO, "\n", 1);
+    sigaction(SIGPIPE, &previous, NULL);
+    return ok;
+}
+
 static bool load_api(void) {
 #ifdef G32X_TESTING
     return test_load_api_fn && test_load_api_fn();
@@ -240,7 +287,7 @@ static NSArray<NSDictionary *> *displays(void) {
     io_iterator_t iterator = IO_OBJECT_NULL;
     kern_return_t r = IOServiceGetMatchingServices(kIOMainPortDefault,
                             IOServiceMatching("DCPAVServiceProxy"), &iterator);
-    if (r) return result;
+    if (r) return nil;
     io_service_t object;
     while ((object = IOIteratorNext(iterator))) {
         CFTypeRef location = IORegistryEntryCreateCFProperty(object, CFSTR("Location"), kCFAllocatorDefault, 0);
@@ -268,8 +315,9 @@ static NSArray<NSDictionary *> *displays(void) {
         }
         IOObjectRelease(object);
     }
+    bool complete = IOIteratorIsValid(iterator);
     IOObjectRelease(iterator);
-    return result;
+    return complete ? result : nil;
 #endif
 }
 
@@ -299,7 +347,6 @@ typedef struct {
     CFTypeRef service;
     CFDictionaryRef identity;
     int registry_lock_fd;
-    int legacy_lock_fd;
     uint64_t locked_registry_id;
     useconds_t delay_us;
     FILE *trace;
@@ -309,24 +356,27 @@ typedef struct {
     char last_error[256];
 } Native;
 
-/* Version 0.1 locks the decimal registry ID. A reset may give the same
- * connector a new ID, so acquire its lock before opening the replacement. */
+static void release_service_lock(Native *n) {
+    if (n->registry_lock_fd < 0) return;
+    close(n->registry_lock_fd);
+    n->registry_lock_fd = -1;
+}
+
+/* A reset can replace the service on the same connector. Keep the old ID
+ * locked until the replacement is locked and its EDID is checked. */
 static bool open_locked_display(Native *n, NSDictionary *display) {
     NSNumber *registry_id = display[@"registry_id"];
     if (!registry_id) return false;
     bool reuse_lock = n->registry_lock_fd >= 0 && n->locked_registry_id == registry_id.unsignedLongLongValue;
     int fd = reuse_lock ? n->registry_lock_fd : acquire_display_lock(registry_id.stringValue);
     if (fd < 0) return false;
-    int legacy = reuse_lock ? n->legacy_lock_fd : acquire_legacy_lock(registry_id.stringValue);
-    if (legacy < 0) { if (!reuse_lock) close(fd); return false; }
     CFTypeRef service = open_display(display);
     if (!service) {
-        if (!reuse_lock) { close(legacy); close(fd); }
+        if (!reuse_lock) close(fd);
         return false;
     }
     if (n->service) CFRelease(n->service);
-    if (!reuse_lock && n->registry_lock_fd >= 0) { close(n->legacy_lock_fd); close(n->registry_lock_fd); }
-    n->legacy_lock_fd = legacy;
+    if (!reuse_lock) release_service_lock(n);
     n->service = service;
     n->registry_lock_fd = fd;
     n->locked_registry_id = registry_id.unsignedLongLongValue;

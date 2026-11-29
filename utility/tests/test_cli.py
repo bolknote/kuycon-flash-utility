@@ -159,13 +159,17 @@ class TestFlashCLI(unittest.TestCase):
             via_status = run_bin(TEST_FLASH, *args, '--report', str(path))
             self.assertEqual(via_status.returncode, 0, via_status.stderr)
             saved_plan = json.loads(path.read_text())
-            self.assertEqual(saved_plan['erase_bytes_planned'], 8192)
-            self.assertTrue(saved_plan['status_identity_matched'])
+            self.assertEqual(saved_plan['erase_bytes_if_4k'], 8192)
+            self.assertEqual(saved_plan['erase_bytes_if_64k'], 65536)
+            self.assertNotIn('erase_offsets', saved_plan)
+            self.assertFalse(saved_plan['status_identity_matched'])
             sidecar.unlink()
             bare_report = root / 'unlinked-plan.json'
             bare = run_bin(TEST_FLASH, *args, '--report', str(bare_report))
             self.assertEqual(bare.returncode, 0, bare.stderr)
-            self.assertFalse(json.loads(bare_report.read_text())['status_identity_matched'])
+            bare_plan = json.loads(bare_report.read_text())
+            self.assertFalse(bare_plan['status_identity_matched'])
+            self.assertNotIn('erase_unit_bytes', bare_plan)
             sidecar.write_text(json.dumps(legacy))
             status['display'] = dict(meta['display'], edid_sha256='a' * 64)
             status_file.write_text(json.dumps(status))
@@ -348,16 +352,17 @@ class TestSavedSFDP(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn('SFDP', report['error'])
 
-    def test_legacy_and_full_reports_use_the_richer_evidence_in_either_direction(self):
+    def test_legacy_and_full_reports_cross_check_the_dump_geometry(self):
         full = self.manifest
         legacy = {k: v for k, v in full.items() if k not in ('sfdp_tables', 'sfdp_header_count')}
-        for backup, status, source in [(full, legacy, 'backup_report'), (legacy, full, 'status_report')]:
-            with self.subTest(source):
+        for backup, status in [(full, legacy), (legacy, full)]:
+            with self.subTest(backup_has_vendor_table='sfdp_tables' in backup):
                 result, report = self.plan(backup, 'MX25V1606F', status)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(report['erase_unit_bytes'], 4096)
-                self.assertEqual(report['geometry_source'], source)
-                self.assertTrue(report['status_identity_matched'])
+                self.assertEqual(report['geometry_source'], 'backup_report')
+                self.assertFalse(report['status_identity_matched'])
+                self.assertTrue(report['status_metadata_consistent'])
                 result, report = self.plan(backup, 'MX25V16066', status)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn('conflicts with the saved SFDP', report['error'])
@@ -377,6 +382,132 @@ class TestSavedSFDP(unittest.TestCase):
         result, report = self.plan(full, status=without_sfdp)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(report['geometry_source'], 'backup_report')
+
+    def test_identical_edids_and_jedec_do_not_bind_a_separate_status(self):
+        old = {k: v for k, v in self.manifest.items() if not k.startswith('sfdp_')}
+        foreign = deepcopy(self.manifest)
+        foreign['display']['registry_path'] += '/other'
+        result, report = self.plan(old, status=foreign)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('connector differs', report['error'])
+        for port in (self.manifest['display']['registry_path'], None):
+            with self.subTest(port=port):
+                foreign['display']['registry_id'] += 1
+                if port is None:
+                    del foreign['display']['registry_path']
+                else:
+                    foreign['display']['registry_path'] = port
+                result, report = self.plan(old, status=foreign)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(report['status_identity_matched'])
+                self.assertNotIn('erase_offsets', report)
+                self.assertIn('erase_bytes_if_64k', report)
+                result, report = self.plan(self.manifest, status=foreign)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(report['geometry_source'], 'backup_report')
+
+    def test_reserved_density_exponent_is_rejected_in_each_saved_input(self):
+        bad = deepcopy(self.manifest)
+        data = bytearray.fromhex(bad['sfdp_bfpt_hex'])
+        data[4:8] = (0x80000018).to_bytes(4, 'little')
+        bad['sfdp_bfpt_hex'] = bad['sfdp_tables'][0]['data_hex'] = data.hex()
+        for manifest, status in [(bad, None), (self.manifest, bad)]:
+            result, report = self.plan(manifest, 'MX25V1606F', status)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('exponent N', report['error'])
+            self.assertNotIn('erase_unit_bytes', report)
+
+
+class TestHostFailures(unittest.TestCase):
+    def test_enumeration_failure_is_distinct_from_an_empty_list(self):
+        for binary in (TEST_MAIN, TEST_FLASH):
+            for fault, expected in [('empty_inventory', 0), ('enumeration', 3)]:
+                with self.subTest(binary=binary.name, fault=fault), tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / 'list.json'
+                    result = run_bin(binary, '--cli', 'list', '--report', str(path),
+                                     env=dict(os.environ, G32X_TEST_FAULT=fault))
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    report = json.loads(path.read_bytes())
+                    self.assertEqual(report['exit_code'], expected)
+                    if expected:
+                        self.assertIn('enumerate', report['error'])
+                        self.assertEqual(result.stdout, b'')
+                    else:
+                        self.assertEqual(json.loads(result.stdout), [])
+
+    def test_list_reports_stdout_errors_including_a_closed_pipe(self):
+        for binary in (TEST_MAIN, TEST_FLASH):
+            for broken_pipe in (False, True):
+                with self.subTest(binary=binary.name, pipe=broken_pipe), tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / 'list.json'
+                    if broken_pipe:
+                        reader, fd = os.pipe()
+                        os.close(reader)
+                    else:
+                        fd = os.open(os.devnull, os.O_RDONLY)
+                    try:
+                        result = subprocess.run([binary, '--cli', 'list', '--report', path],
+                                                stdout=fd, stderr=subprocess.PIPE, timeout=10)
+                    finally:
+                        os.close(fd)
+                    self.assertEqual(result.returncode, 6, result.stderr)
+                    report = json.loads(path.read_bytes())
+                    self.assertFalse(report['success'])
+                    self.assertEqual(report['exit_code'], 6)
+
+    def test_report_is_only_published_after_a_successful_sync(self):
+        for binary in (TEST_MAIN, TEST_FLASH):
+            for fault, expected in [('report_fsync', 6), ('report_kill', -signal.SIGKILL)]:
+                with self.subTest(binary=binary.name, fault=fault), tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / 'report.json'
+                    result = run_bin(binary, '--cli', 'list', '--report', str(path),
+                                     env=dict(os.environ, G32X_TEST_FAULT=fault, G32X_TEST_LOCK_DIR=tmp))
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertFalse(path.exists())
+                    self.assertEqual(Path(str(path) + '.partial').exists(), fault == 'report_kill')
+
+    def test_short_report_write_never_exposes_a_truncated_final_file(self):
+        def limit_report_size():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (32, 32))
+
+        for binary in (TEST_MAIN, TEST_FLASH):
+            with self.subTest(binary=binary.name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'report.json'
+                result = subprocess.run([binary, '--cli', 'list', '--report', path], capture_output=True,
+                                        preexec_fn=limit_report_size, timeout=10,
+                                        env=dict(os.environ, LLVM_PROFILE_FILE=os.devnull))
+                self.assertEqual(result.returncode, 6, result.stderr)
+                self.assertFalse(path.exists())
+                self.assertFalse(Path(str(path) + '.partial').exists())
+
+    def test_missing_connector_blocks_every_command_that_could_reset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = root / 'image.bin'
+            data = bytearray(0x200000)
+            data[:18] = b'Kuycon G32XRTD2738'
+            image.write_bytes(data)
+            env = dict(os.environ, G32X_TEST_FAULT='missing_connector')
+            cases = [(TEST_MAIN, ['dump', '--output', str(root / 'dump.bin')]),
+                     (TEST_MAIN, ['id']), (TEST_MAIN, ['recover']),
+                     (TEST_FLASH, ['status']), (TEST_FLASH, ['recover']),
+                     (TEST_FLASH, ['plan', str(image)]),
+                     (TEST_FLASH, [str(image), '--confirm-flash', '--backup', str(root / 'backup.bin')])]
+            for i, (binary, args) in enumerate(cases):
+                with self.subTest(binary=binary.name, args=args):
+                    report = root / f'report-{i}.json'
+                    result = run_bin(binary, '--cli', *args, '--report', str(report), env=env)
+                    self.assertEqual(result.returncode, 3, result.stderr)
+                    record = json.loads(report.read_bytes())
+                    self.assertIn('connector path', record['error'])
+                    self.assertFalse(record['entry_attempted'] or record['reset_attempted'])
+                    self.assertEqual(record['i2c_reads'], 0)
+                    self.assertEqual(record.get('i2c_writes', record.get('i2c_control_writes')), 0)
+            self.assertEqual(run_bin(TEST_MAIN, '--cli', 'probe', env=env).returncode, 0)
+            for binary in (TEST_MAIN, TEST_FLASH):
+                self.assertEqual(run_bin(binary, '--cli', 'list', env=env).returncode, 0)
+            self.assertFalse((root / 'backup.bin').exists())
 
 
 class TestPartialFiles(unittest.TestCase):
@@ -432,11 +563,19 @@ class TestSimulatedDisplayCLI(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 clients.append((binary, env, json.loads(result.stdout)[0]))
             display = clients[0][2]
+            for binary, env, item in clients:
+                with self.subTest(binary=binary.name):
+                    with (shared / f"g32x-device-{item['registry_id']}.lock").open('a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        res = run_bin(binary, '--cli', 'recover', env=env)
+                        self.assertEqual(res.returncode, 3, res.stderr)
+                        self.assertIn(b'lock the display service', res.stderr)
             connector = hashlib.sha256(display['registry_path'].encode()).hexdigest()[:16]
             with (shared / f'g32x-device-{connector}.lock').open('w') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 for binary, env, _ in clients:
                     res = run_bin(binary, '--cli', 'recover', env=env)
+                    self.assertEqual(res.returncode, 3, res.stderr)
                     self.assertIn(b'Another instance', res.stderr)
             port_key = hashlib.sha256(display['registry_path'].encode()).hexdigest()
             for key in (display['edid_sha256'], 'port-' + port_key):

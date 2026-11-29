@@ -21,7 +21,7 @@ list enumerates external IOAV displays and their EDIDs. probe reads register 6F 
 
 The tool prevents automatic computer and display sleep during the session. Keep the display powered and connected until ISP exit finishes. If another monitor-control application interferes, close it before the next attempt.
 
-By default the utility requires one display with a valid EDID, manufacturer KUY and a name containing G32X. When multiple G32X monitors are connected, use the current service_id from list. Reconnection or restart can change this identifier.
+By default the utility requires one display with a valid EDID, manufacturer KUY and a name containing G32X. When multiple G32X monitors are connected, use the current service_id from list. Commands that can enter ISP or reset the controller also require the connector's IORegistry path for reconnection. Reconnection or restart can change the service_id.
 
   ./g32x-dump dump --service 0x123456789 --output G32X-backup.bin
 
@@ -29,14 +29,16 @@ Backup verification
 
 dump reads the JEDEC ID three times. Recognized families are Winbond EF40xx, Macronix C220xx and GigaDevice C840xx with density codes 0x13 through 0x18. The G32X requires at least 2 MiB. An unknown ID or capacity stops the backup. The supplied image size is never used to guess the chip capacity.
 
-The tool compares byte and block reads of the first 256 bytes, reads the full capacity twice, compares the second pass byte by byte with the first, and calculates both SHA-256 digests. It also checks for the Kuycon G32X and RTD2738 strings to detect consistently incorrect reads. These markers do not authenticate the firmware.
+Before reading the array, the tool checks the capacity from the JEDEC ID against the SFDP basic parameter table when available. A conflicting, invalid or unrepresentable density stops the backup. Older chips with no SFDP can still be backed up using a recognized JEDEC ID.
+
+The first 256 bytes provide a quick single-byte and block read check. Across the full array, the tool reads each byte once individually and once in a block. The verification pass also restarts the FIFO at different addresses. The tool compares the second pass against the file and checks both SHA-256 digests and the G32X and RTD2738 firmware markers. The backup_read_chunks report field lists the two transfer sizes. With --chunk 1 the reference pass uses two-byte transfers.
 
   G32X-backup.bin       Verified main flash address space, including settings and calibration
   G32X-backup.bin.json  Chip ID, capacity, hashes, verification, SFDP tables when readable, and ISP exit status
 
 Output files use mode 0600. Existing files are never overwritten. Until verification succeeds, the backup uses the .partial suffix. On cancellation, failure or missing markers, the tool keeps every byte it wrote and removes an empty .partial file. The JSON report records the reason when it can be written. The image excludes separate OTP areas and status registers.
 
-Choose distinct names for the dump, partial file, report and trace. Publication requires an exclusive rename or a hard link on the destination volume. When neither operation is supported, the verified data stays in the .partial file and the tool exits with status 6.
+Choose distinct names for the dump, report, their .partial files and the trace. Both tools reserve REPORT.partial at startup, sync the finished JSON, and publish it exclusively under the final name. A forced termination can leave REPORT.partial. Use a fresh report name on retry. Publication requires an exclusive rename or a hard link on the destination volume.
 
 Options
 
@@ -45,7 +47,7 @@ Options
   --trace trace.jsonl  Optional transaction log with the first 16 packet bytes
   --report file.json   Override the JSON report path
 
-Two passes over 2 MiB take several minutes. A FIFO failure stops the read because the pointer may already have advanced. A new session can use a fresh filename, smaller blocks and a longer delay.
+One pass over 2 MiB now uses 2,097,152 individual byte transfers. Wall-clock time depends on the transport and --delay-us. A FIFO failure stops the read because the pointer may already have advanced. A new session can use a fresh filename.
 
 Cancellation and recovery
 
@@ -95,13 +97,15 @@ Plan from existing files without opening a display connection.
 
   ./g32x-flash plan candidate.bin --from-dump backup.bin
 
-The planner checks the hash and capacity in the adjacent backup report, then decodes the saved SFDP. For an older backup, supply its monitor's status report with --status-report status.json. This input is available only for offline planning. The planner checks the EDID hash and JEDEC ID against the backup report when present. It validates both captures, compares their shared SFDP bytes and uses the more complete capture. An invalid parameter table or conflicting bytes stop the plan. A bare dump with no geometry information still gets 4 KiB and 64 KiB estimates.
+The planner checks the hash and capacity in the adjacent backup report, then decodes that report's SFDP to calculate exact erase offsets. An optional --status-report supplies a cross-check. The planner compares EDID, JEDEC ID, recorded connector paths when available, and overlapping SFDP bytes. A conflict stops the plan. Two monitors can share an EDID and JEDEC ID, and a different monitor can occupy the same connector. If the backup lacks its own geometry, the planner gives 4 KiB and 64 KiB estimates unless an independently known chip marking supplies the size.
 
 The default plan preserves settings bank 1A. sectors_changed counts differing logical 4 KiB sectors after preservation. When the physical geometry is known, erase_offsets lists byte offsets, erase_unit_bytes gives the size of each unit and erase_bytes_planned is the total for the forward write. Use --overwrite-settings to include bank 1A.
 
 Before changing the array, the writer compares two full live reads, checks G32X firmware markers, reads back the published backup and reconfirms the chip profile. It updates whole changed erase units, verifies the full merged image and restores the saved protection settings. The supported Winbond and GigaDevice profiles use volatile status writes for the temporary unlock. After an interruption, the writer waits for the flash to finish its current operation before restoring protection or checking chip identity for rollback. If protection cannot be verified, it keeps the controller in ISP.
 
-On cancellation or a write/verification error, the writer attempts one rollback of all potentially touched erase units from the verified backup and compares the entire chip with that backup. A controller restart requires a verified image and verified protection. If verification still fails, keep the device powered and retain the backup and JSON report for service recovery. Both tools consult shared per-connector and per-EDID pending-update files before a new session can reset the device. The report lists any retained recovery guards. Older utility releases do not honor these guards. Power loss, a host restart or an external updater can bypass host-side coordination.
+On cancellation or a write/verification error, the writer restores potentially touched erase units from the backup. If readback disagrees for one unit, it records the failed unit, checks ISP mode, idle state and chip identity, restores any individual lock, and continues with the other touched units. A transport error, a timeout, a failed lock restoration or a changed identity stops further array operations. A successful rollback requires a full-image comparison. A controller restart requires a verified image and verified protection.
+
+After an unverified rollback, keep the device powered and retain the backup and JSON report for service recovery. The report includes the count and first offset of local rollback mismatches and lists any retained recovery guards. Both utilities store their device locks and recovery guards in /private/tmp regardless of TMPDIR. Before allowing a reset, they check the guards for both the connector and the monitor's EDID.
 
 Chip geometry references
 

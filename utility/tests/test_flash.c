@@ -25,6 +25,8 @@ typedef struct {
     uint32_t capacity, erase_size;
     bool fail_next_unlocked_status, ignore_relock, lose_erase_ack;
     uint32_t corrupt_read_offset;
+    uint32_t stuck_erase_address, disconnect_at;
+    bool disconnected, replace_chip_on_stuck_read, busy_on_stuck_read;
     unsigned sr3_reads, sector_unlocks, sector_locks;
     unsigned status_write_ms, erase_ms_after_lost_ack;
     uint64_t flash_busy_until;
@@ -46,6 +48,7 @@ static void nor_init(NorMock *m, uint32_t cap, const uint8_t id[3],
     m->capacity = cap;
     m->erase_size = RTK_FLASH_SECTOR_SIZE;
     m->corrupt_read_offset = 0x1005;
+    m->stuck_erase_address = m->disconnect_at = UINT32_MAX;
     memcpy(m->id, id, 3);
     m->sr1 = m->nv_sr1 = sr1;
     m->sr2 = m->nv_sr2 = sr2;
@@ -84,6 +87,7 @@ static bool nor_sector_is_protected(const NorMock *m, uint32_t addr) {
 static int nor_read(void *ctx, uint8_t reg, uint8_t *out, size_t len) {
     NorMock *m = ctx;
     ++m->reads; ++m->time;
+    if (m->disconnected) return -1;
     if (m->fail_next_unlocked_status && reg == 0x67 && m->regs[0x61] == 0x05 && m->sr1 == 0) {
         m->fail_next_unlocked_status = false; return -1;
     }
@@ -92,6 +96,9 @@ static int nor_read(void *ctx, uint8_t reg, uint8_t *out, size_t len) {
             if (m->dummy) { out[i] = 0xee; m->dummy = false; }
             else {
                 uint32_t idx = m->read_cursor % m->capacity;
+                if (idx == m->disconnect_at) { m->disconnected = true; return -1; }
+                if (idx == m->stuck_erase_address && m->replace_chip_on_stuck_read) m->id[0] = 0xc2;
+                if (idx == m->stuck_erase_address && m->busy_on_stuck_read) m->flash_busy_until = UINT64_MAX;
                 uint8_t v = m->mem[idx];
                 if (m->force_verify_corrupt && m->programs > 0 && idx == m->corrupt_read_offset) v ^= 0x01;
                 out[i] = v;
@@ -108,6 +115,7 @@ static int nor_read(void *ctx, uint8_t reg, uint8_t *out, size_t len) {
 static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
     NorMock *m = ctx;
     ++m->writes; ++m->time;
+    if (m->disconnected) return -1;
     switch (reg) {
         case 0xf4:
             if (val == 0x9f) m->idx_bank_mode = true;
@@ -227,6 +235,7 @@ static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
                     a &= ~(m->erase_size - 1u);
                     if (!nor_sector_is_protected(m, a)) {
                         memset(m->mem + a, 0xff, m->erase_size);
+                        if (a == m->stuck_erase_address) m->mem[a] = 0;
                     }
                     ++m->erases;
                     if (m->lose_erase_ack) {
@@ -260,6 +269,7 @@ static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
 static int nor_write_bytes(void *ctx, uint8_t reg, const uint8_t *data, size_t len) {
     NorMock *m = ctx;
     ++m->writes; ++m->time;
+    if (m->disconnected) return -1;
     if (reg != 0x70 || len == 0 || len > RTK_FLASH_PAGE_SIZE) return -1;
     memcpy(m->fifo, data, len);
     m->fifo_len = len;
@@ -831,8 +841,7 @@ UTEST(flash_probe, sfdp_rems_res_and_scur_decoding) {
     uint8_t big_bfpt[80];
     memset(big_bfpt, 0, sizeof(big_bfpt));
     big_bfpt[0] = 0x00; big_bfpt[1] = 0xff; /* hybrid/non-uniform DW1 -> must NOT confirm uniform 4K */
-    /* DW2 with bit 31 = 1, exponent = 24 -> 2^(24-3) = 2 MiB */
-    big_bfpt[4] = 0x18; big_bfpt[5] = 0x00; big_bfpt[6] = 0x00; big_bfpt[7] = 0x80;
+    big_bfpt[4] = big_bfpt[5] = big_bfpt[6] = 0xff; /* linear 16 Mbit */
     big_bfpt[28] = 0x0c; big_bfpt[29] = 0x20; /* 4 KiB = 0x20 in DW8 alone is not uniform */
     UT_ASSERT_EQ_INT(rtk_flash_parse_sfdp(NULL, big_bfpt, sizeof(big_bfpt), &info), -1);
     UT_ASSERT_EQ_INT(rtk_flash_parse_sfdp(hdr, big_bfpt, sizeof(big_bfpt), NULL), -1);
@@ -1040,5 +1049,97 @@ UTEST(flash_probe, marked_macronix_checks_vendor_table_by_full_id) {
     UT_ASSERT_EQ_U64(m.programs, 0);
     nor_free(&m);
 }
+
+UTEST(sfdp, density_encoding_boundaries) {
+    uint8_t capture[256];
+    load_g32x_sfdp(capture);
+    RtkSfdpInfo info;
+    const struct { uint32_t dw2, bytes; } cases[] = {
+        {0x00ffffff, 0x200000}, {0x7fffffff, 0x10000000}, {0x00fffffe, 0},
+        {0x80000000, 0}, {0x80000018, 0}, {0x8000001f, 0},
+        {0x80000020, 0x20000000}, {0x80000021, 0x40000000}, {0x80000022, 0x80000000},
+        {0x80000023, 0}, {0xffffffff, 0}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        for (unsigned j = 0; j < 4; ++j) capture[0x34 + j] = (uint8_t)(cases[i].dw2 >> (8*j));
+        UT_ASSERT_EQ_INT(rtk_flash_parse_sfdp(capture, capture + 0x30, 36, &info), 0);
+        UT_ASSERT_EQ_U64(info.density_bytes, cases[i].bytes);
+        UT_ASSERT((rtk_sfdp_capacity_error(&info, 0x200000) == NULL) == (cases[i].bytes == 0x200000));
+        UT_ASSERT(info.erase_4k_20_confirmed == (cases[i].bytes != 0));
+    }
+}
+
+enum RollbackFault { STUCK_SECTOR, LOST_BUS, STUCK_THEN_LOST, REPLACED_DEVICE, STUCK_BUSY, RELOCK_FAILURE };
+
+static void exercise_rollback_fault(enum RollbackFault fault) {
+    const uint8_t id[] = {0xef, 0x40, 0x15};
+    const uint32_t units[] = {0x2000, 0x4000, 0x6000};
+    NorMock m;
+    RtkFlashSession s;
+    nor_init(&m, 0x200000, id, 0, 0, 4); /* individual Winbond locks */
+    rtk_flash_init(&s, nor_io(&m));
+    UT_ASSERT_EQ_INT(rtk_flash_enter(&s), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_identify(&s, NULL), 0);
+    UT_ASSERT_EQ_INT(rtk_flash_select_profile(&s, rtk_flash_profile("W25Q16JV-IQ")), 0);
+    rtk_flash_allow_writes(&s, true);
+    UT_ASSERT_EQ_INT(rtk_flash_unprotect(&s), 0);
+    uint8_t *original = malloc(m.capacity), *target = malloc(m.capacity);
+    UT_ASSERT_NOT_NULL(original);
+    UT_ASSERT_NOT_NULL(target);
+    memcpy(original, m.mem, m.capacity);
+    memcpy(target, original, m.capacity);
+    for (unsigned i = 0; i < 3; ++i) target[units[i]] ^= 1;
+    /* Fail the full-image comparison after all three changed units verified. */
+    m.force_verify_corrupt = true;
+    m.corrupt_read_offset = 0x10001;
+    RtkFlashStats stats;
+    UT_ASSERT_EQ_INT(rtk_flash_write_diff(&s, original, target, m.capacity, 128, 128, &stats, NULL, NULL), -1);
+    UT_ASSERT_EQ_U64(stats.sectors_verified, 3);
+    m.force_verify_corrupt = false;
+    if (fault != LOST_BUS) m.stuck_erase_address = units[0];
+    if (fault == LOST_BUS) m.disconnect_at = units[0];
+    if (fault == STUCK_THEN_LOST) m.disconnect_at = units[1];
+    m.replace_chip_on_stuck_read = fault == REPLACED_DEVICE;
+    m.busy_on_stuck_read = fault == STUCK_BUSY;
+    m.ignore_relock = fault == RELOCK_FAILURE;
+    UT_ASSERT_EQ_INT(rtk_flash_rollback(&s, original, m.capacity, 128, 128), -1);
+    UT_ASSERT_EQ_U64(s.rollback_mismatched_units, fault == LOST_BUS ? 0 : 1);
+    if (fault != LOST_BUS) {
+        UT_ASSERT_EQ_U64(s.rollback_first_mismatch_unit, units[0]);
+        UT_ASSERT(m.mem[units[0]] != original[units[0]]);
+    }
+    if (fault == STUCK_SECTOR) {
+        UT_ASSERT_EQ_U64(m.erases, 6);
+        UT_ASSERT_MEM_EQ(m.mem + units[1], original + units[1], 4096);
+        UT_ASSERT_MEM_EQ(m.mem + units[2], original + units[2], 4096);
+        for (unsigned i = 0; i < 3; ++i) UT_ASSERT(m.sector_locked[nor_lock_index(&m, units[i])]);
+    } else {
+        UT_ASSERT_EQ_U64(m.erases, fault == STUCK_THEN_LOST ? 5 : 4);
+        UT_ASSERT_MEM_EQ(m.mem + units[2], target + units[2], 4096);
+        const char *reason = "I2C read failed";
+        if (fault == REPLACED_DEVICE) reason = "identity changed";
+        if (fault == STUCK_BUSY) reason = "Timeout waiting for flash WIP";
+        if (fault == RELOCK_FAILURE) reason = "lock was not restored";
+        UT_ASSERT_STR_CONTAINS(s.error, reason);
+    }
+    unsigned writes_before_cleanup = m.writes, locks_before_cleanup = m.sector_locks;
+    UT_ASSERT_EQ_INT(rtk_flash_finish(&s), -1);
+    UT_ASSERT(s.image_unverified && !s.reset_attempted && !m.resets);
+    if (m.disconnected) UT_ASSERT_EQ_U64(m.writes, writes_before_cleanup);
+    if (fault == REPLACED_DEVICE) {
+        UT_ASSERT_EQ_U64(m.sector_locks, locks_before_cleanup);
+        UT_ASSERT(s.protection_pending && !s.protection_restored);
+    }
+    free(target);
+    free(original);
+    nor_free(&m);
+}
+
+UTEST(recovery, local_sector_failure_restores_other_units) { exercise_rollback_fault(STUCK_SECTOR); }
+UTEST(recovery, disconnect_stops_rollback_immediately) { exercise_rollback_fault(LOST_BUS); }
+UTEST(recovery, disconnect_after_a_local_failure_stops_remaining_writes) { exercise_rollback_fault(STUCK_THEN_LOST); }
+UTEST(recovery, identity_change_after_a_local_failure_stops_remaining_writes) { exercise_rollback_fault(REPLACED_DEVICE); }
+UTEST(recovery, busy_timeout_after_a_local_failure_stops_remaining_writes) { exercise_rollback_fault(STUCK_BUSY); }
+UTEST(recovery, unconfirmed_sector_lock_stops_remaining_writes) { exercise_rollback_fault(RELOCK_FAILURE); }
 
 UTEST_MAIN()

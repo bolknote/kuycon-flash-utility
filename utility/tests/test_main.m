@@ -1,6 +1,7 @@
 #include "utest.h"
 #include "../src/main.m"
 #include "g32x_sfdp_fixture.h"
+#include "cli_host_faults.h"
 
 /* --- Virtual monitor / IOAVService mock state --- */
 
@@ -25,6 +26,8 @@ typedef struct {
     bool identify_fails;
     bool probe_fails;
     bool mismatch_block_read;
+    uint32_t block_fault_offset;
+    uint32_t unreadable_sfdp_offset;
     bool mismatch_pass2;
     bool uniform_first_256;
     bool omit_markers;
@@ -142,6 +145,7 @@ static IOReturn mock_av_read(CFTypeRef service, uint32_t addr, uint32_t reg,
                 uint32_t idx = env.cursor % env.flash_size;
                 uint8_t b = env.flash[idx];
                 if (env.mismatch_block_read && len > 1 && idx == 17) b ^= 0xff;
+                if (env.block_fault_offset && idx == env.block_fault_offset && len > 1) b ^= 1;
                 if (env.mismatch_pass2 && env.reads > 9000 && idx == 4096) b ^= 0x55;
                 out[i] = b;
             }
@@ -153,6 +157,7 @@ static IOReturn mock_av_read(CFTypeRef service, uint32_t addr, uint32_t reg,
     if (reg >= 0x67 && reg <= 0x69) {
         if (env.identify_fails) return kIOReturnIOError;
         if (env.regs[0x61] == 0x5a) {
+            if (env.cursor == env.unreadable_sfdp_offset) return kIOReturnIOError;
             uint32_t off = env.cursor + reg - 0x68;
             out[0] = off < sizeof(env.sfdp) ? env.sfdp[off] : 0xff;
         } else {
@@ -215,6 +220,7 @@ static void reset_env(void) {
     env_inventory = nil;
     env_inventory_after_reset = nil;
     memset(&env, 0, sizeof(env));
+    env.unreadable_sfdp_offset = UINT32_MAX;
     load_g32x_sfdp(env.sfdp);
     interrupted = 0;
     env.load_api_ok = true;
@@ -548,14 +554,13 @@ UTEST(transport, native_read_reconnect_and_trace_accounting) {
 
     CFRelease(n.service);
     CFRelease(n.identity);
-    close(n.legacy_lock_fd);
-    close(n.registry_lock_fd);
+    release_service_lock(&n);
     remove_dir(dir);
 }
 
 /* --- End-to-end g32x_main integration tests --- */
 
-UTEST(transport, replacement_service_must_hold_its_legacy_lock) {
+UTEST(transport, replacement_service_must_hold_its_registry_lock) {
     reset_env();
     NSDictionary *first = env_inventory[0];
     NSString *first_id = [first[@"registry_id"] stringValue];
@@ -571,14 +576,44 @@ UTEST(transport, replacement_service_must_hold_its_legacy_lock) {
     UT_ASSERT(!reconnect_after_reset(&n));
     UT_ASSERT_EQ_U64(n.service_reopens, 0);
     close(competing);
+    env.open_display_ok = false;
+    UT_ASSERT(!reconnect_after_reset(&n));
+    UT_ASSERT_EQ_INT(acquire_display_lock(first_id), -1);
+    int available = acquire_display_lock(next_id);
+    UT_ASSERT(available >= 0);
+    close(available);
+    env.open_display_ok = true;
     UT_ASSERT(reconnect_after_reset(&n));
     UT_ASSERT_EQ_INT(acquire_display_lock(next_id), -1);
     int released = acquire_display_lock(first_id);
     UT_ASSERT(released >= 0);
     close(released);
-    close(n.legacy_lock_fd);
-    close(n.registry_lock_fd);
+    release_service_lock(&n);
     CFRelease(n.service);
+}
+
+UTEST(files, report_staging_reserves_the_name_and_never_replaces_a_competitor) {
+    reset_env();
+    NSString *dir = make_temp_dir(), *report = [dir stringByAppendingPathComponent:@"plan.json"];
+    NSString *stage = [report stringByAppendingString:@".partial"];
+    int fd = reserve_report(report, stage);
+    UT_ASSERT(fd >= 0 && ![NSFileManager.defaultManager fileExistsAtPath:report]);
+    UT_ASSERT_EQ_INT(reserve_report(report, stage), -1);
+    UT_ASSERT([@"existing" writeToFile:report atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    UT_ASSERT(!finish_report(fd, stage, report, @{@"success": @YES}));
+    UT_ASSERT(![NSFileManager.defaultManager fileExistsAtPath:stage]);
+    UT_ASSERT([[NSString stringWithContentsOfFile:report encoding:NSUTF8StringEncoding error:nil] isEqual:@"existing"]);
+
+    /* A renamed or replaced staging file belongs to its new writer. */
+    UT_ASSERT_EQ_INT(unlink(report.fileSystemRepresentation), 0);
+    fd = reserve_report(report, stage);
+    UT_ASSERT(fd >= 0);
+    UT_ASSERT_EQ_INT(unlink(stage.fileSystemRepresentation), 0);
+    UT_ASSERT([@"other" writeToFile:stage atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    UT_ASSERT(!finish_report(fd, stage, report, @{@"success": @YES}));
+    UT_ASSERT(![NSFileManager.defaultManager fileExistsAtPath:report]);
+    UT_ASSERT([[NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil] isEqual:@"other"]);
+    remove_dir(dir);
 }
 
 UTEST(main_flow, load_api_display_selection_lock_and_pm_assertions) {
@@ -613,15 +648,6 @@ UTEST(main_flow, load_api_display_selection_lock_and_pm_assertions) {
     flock(lfd, LOCK_UN);
     close(lfd);
 
-    /* The released 0.1 binary uses the decimal registry ID (0xbbbb = 48059). */
-    NSString *legacy_path = [test_lock_directory stringByAppendingPathComponent:@"g32x-isp-48059.lock"];
-    int legacy = open(legacy_path.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    UT_ASSERT(legacy >= 0);
-    UT_ASSERT_EQ_INT(flock(legacy, LOCK_EX | LOCK_NB), 0);
-    unsigned reads_before = env.reads;
-    UT_ASSERT_EQ_INT(run_main_quiet(@[@"recover"]), 3);
-    UT_ASSERT_EQ_U64(env.reads, reads_before);
-    close(legacy);
     UT_ASSERT_EQ_INT(run_main_quiet(@[@"probe"]), 0);
 
     /* open_display fails -> exit 3. */
@@ -792,6 +818,62 @@ UTEST(main_flow, dump_full_verified_2mib_with_trace_and_reconnect) {
     remove_dir(dir);
 }
 
+UTEST(main_flow, dump_detects_repeatable_fifo_corruption_beyond_the_sample) {
+    for (NSString *chunk in @[@"128", @"1", @"3", @"256"]) {
+        reset_env();
+        env.block_fault_offset = chunk.intValue <= 3 ? env.flash_size - 1 : 0x12005;
+        NSString *dir = make_temp_dir(), *out = [dir stringByAppendingPathComponent:@"backup.bin"];
+        UT_ASSERT_EQ_INT(run_main_quiet(@[@"dump", @"--output", out, @"--chunk", chunk]), 5);
+        NSDictionary *r = read_json([out stringByAppendingString:@".json"]);
+        NSString *location = [NSString stringWithFormat:@"0x%06x", env.block_fault_offset];
+        UT_ASSERT_STR_CONTAINS([r[@"error"] UTF8String], location.UTF8String);
+        UT_ASSERT([r[@"single_byte_vs_block_read_verified"] boolValue]);
+        UT_ASSERT(![r[@"dump_verified"] boolValue] && [r[@"reset_confirmed"] boolValue]);
+        UT_ASSERT(![NSFileManager.defaultManager fileExistsAtPath:out]);
+        remove_dir(dir);
+    }
+}
+
+UTEST(main_flow, dump_checks_density_before_reading_the_array) {
+    for (unsigned i = 0; i < 3; ++i) {
+        reset_env();
+        if (i == 0) env.sfdp[0x37] = 1; /* 4 MiB SFDP vs 2 MiB JEDEC */
+        if (i == 1) memcpy(env.sfdp + 0x34, (uint8_t[]){24, 0, 0, 0x80}, 4);
+        if (i == 2) memset(env.sfdp, 0xff, sizeof(env.sfdp));
+        NSString *dir = make_temp_dir(), *out = [dir stringByAppendingPathComponent:@"backup.bin"];
+        UT_ASSERT_EQ_INT(run_main_quiet(@[@"dump", @"--output", out]), i == 2 ? 0 : 4);
+        NSDictionary *r = read_json([out stringByAppendingString:@".json"]);
+        UT_ASSERT([r[@"dump_verified"] boolValue] == (i == 2));
+        UT_ASSERT([NSFileManager.defaultManager fileExistsAtPath:out] == (i == 2));
+        if (i != 2) {
+            UT_ASSERT_STR_CONTAINS([r[@"error"] UTF8String], "density");
+            UT_ASSERT(!r[@"pass1_bytes"] && ![NSFileManager.defaultManager fileExistsAtPath:[out stringByAppendingString:@".partial"]]);
+        }
+        remove_dir(dir);
+    }
+}
+
+UTEST(main_flow, partial_sfdp_capture_preserves_known_capacity_evidence) {
+    const uint32_t failures[] = {0, 0x30, 0x60, 0x60};
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+        reset_env();
+        env.unreadable_sfdp_offset = failures[i];
+        if (i == 3) env.sfdp[0x37] = 1;
+        bool verified = i == 0 || i == 2; /* no header, or a complete consistent BFPT */
+        NSString *dir = make_temp_dir(), *out = [dir stringByAppendingPathComponent:@"backup.bin"];
+        UT_ASSERT_EQ_INT(run_main_quiet(@[@"dump", @"--output", out]), verified ? 0 : 4);
+        NSDictionary *r = read_json([out stringByAppendingString:@".json"]);
+        UT_ASSERT(r[@"sfdp_read_error"] && !r[@"sfdp_tables"]);
+        UT_ASSERT([r[@"dump_verified"] boolValue] == verified);
+        UT_ASSERT([NSFileManager.defaultManager fileExistsAtPath:out] == verified);
+        if (i == 2) {
+            UT_ASSERT(r[@"sfdp_bfpt_hex"]);
+            UT_ASSERT_EQ_U64([r[@"sfdp_density_bytes"] unsignedIntValue], env.flash_size);
+        }
+        remove_dir(dir);
+    }
+}
+
 UTEST(main_flow, dump_error_and_cancellation_paths) {
     NSString *dir = make_temp_dir();
 
@@ -922,6 +1004,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     int result;
     if (argc > 1 && strcmp(argv[1], "--cli") == 0) {
         reset_env();
+        env_inventory = configure_cli_host(env_inventory);
         result = g32x_main(argc - 1, argv + 1);
     } else {
         result = utest_run(argc, argv);

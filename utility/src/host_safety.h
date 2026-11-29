@@ -20,9 +20,11 @@ static NSString *shared_lock_directory(void) {
     return @"/private/tmp";
 }
 
-static int acquire_file_lock(NSString *path, int flags, mode_t mode) {
+static int acquire_display_lock(NSString *key) {
+    NSString *name = [NSString stringWithFormat:@"g32x-device-%@.lock", key];
+    NSString *path = [shared_lock_directory() stringByAppendingPathComponent:name];
     int fd = open(path.fileSystemRepresentation,
-                  flags | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, mode);
+                  O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 || flock(fd, LOCK_EX | LOCK_NB)) {
@@ -30,22 +32,6 @@ static int acquire_file_lock(NSString *path, int flags, mode_t mode) {
         return -1;
     }
     return fd;
-}
-
-static int acquire_display_lock(NSString *key) {
-    NSString *name = [NSString stringWithFormat:@"g32x-device-%@.lock", key];
-    return acquire_file_lock([shared_lock_directory() stringByAppendingPathComponent:name], O_RDONLY, 0644);
-}
-
-/* Coordinate with released readers that lock the current user's decimal IORegistry ID. */
-static int acquire_legacy_lock(NSString *key) {
-#ifdef G32X_TESTING
-    NSString *directory = test_lock_directory;
-#else
-    NSString *directory = NSTemporaryDirectory();
-#endif
-    NSString *name = [NSString stringWithFormat:@"g32x-isp-%@.lock", key];
-    return acquire_file_lock([directory stringByAppendingPathComponent:name], O_RDWR, 0600);
 }
 
 /* Both tools consult the same guard after the exclusive display lock is held.

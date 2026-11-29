@@ -111,6 +111,7 @@ typedef struct {
     bool status_saved;
     bool protection_pending, protection_restored;
     bool sector_lock_pending, image_unverified;
+    uint32_t rollback_mismatched_units, rollback_first_mismatch_unit;
     uint32_t sector_lock_address;
     uint8_t touched_units[RTK_FLASH_MAX_CAPACITY / RTK_FLASH_SECTOR_SIZE / 8u];
     char error[256];

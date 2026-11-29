@@ -19,6 +19,8 @@ typedef struct {
     uint64_t last_progress;
     CC_SHA256_CTX hash;
     uint8_t *image;
+    uint8_t disk_block[4096];
+    uint32_t disk_start, disk_end;
     bool file_error;
     char error[256];
 } DumpSink;
@@ -35,17 +37,22 @@ static int dump_sink(void *context, uint32_t offset, const uint8_t *data, size_t
         }
         memcpy(s->image + offset, data, length);
     } else {
-        uint8_t previous[RTK_MAX_CHUNK];
-        size_t got = 0;
-        while (got < length) {
-            ssize_t n = pread(s->fd, previous + got, length - got, (off_t)(offset + got));
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) {
-                s->file_error = true;
-                snprintf(s->error, sizeof(s->error), "Reading first-pass dump failed."); return -1;
+        if (offset == 0 || offset < s->disk_start || offset + length > s->disk_end) {
+            size_t size = MIN(sizeof(s->disk_block), s->capacity - offset);
+            s->disk_start = s->disk_end = offset;
+            size_t got = 0;
+            while (got < size) {
+                ssize_t n = pread(s->fd, s->disk_block + got, size - got, (off_t)(offset + got));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) {
+                    s->file_error = true;
+                    snprintf(s->error, sizeof(s->error), "Reading first-pass dump failed."); return -1;
+                }
+                got += (size_t)n;
             }
-            got += (size_t)n;
+            s->disk_end = offset + (uint32_t)size;
         }
+        const uint8_t *previous = s->disk_block + (offset - s->disk_start);
         if (memcmp(previous, data, length)) {
             size_t i = 0; while (i < length && previous[i] == data[i]) ++i;
             snprintf(s->error, sizeof(s->error), "Two reads differ at 0x%06x: %02x vs %02x.",
@@ -136,9 +143,10 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
     NSString *partial = output ? [output stringByAppendingString:@".partial"] : nil;
     NSString *report_path = options[@"--report"];
     if (is_dump && !report_path) report_path = [output stringByAppendingString:@".json"];
+    NSString *report_partial = [report_path stringByAppendingString:@".partial"];
     NSString *trace_path = options[@"--trace"];
     NSMutableSet<NSArray *> *used_paths = [NSMutableSet new];
-    for (NSString *p in @[output ?: @"", partial ?: @"", report_path ?: @"", trace_path ?: @""]) {
+    for (NSString *p in @[output ?: @"", partial ?: @"", report_path ?: @"", report_partial ?: @"", trace_path ?: @""]) {
         if (p.length == 0) continue;
         NSArray *key = output_path_key(p);
         if (!key) {
@@ -154,7 +162,7 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
     IOPMAssertionID display_awake = kIOPMNullAssertionID;
     IOPMAssertionID system_awake = kIOPMNullAssertionID;
     FILE *trace = NULL;
-    if (report_path && (report_fd = reserve_file(report_path)) < 0) {
+    if (report_path && (report_fd = reserve_report(report_path, report_partial)) < 0) {
         fprintf(stderr, "Could not create report %s: %s\n", report_path.fileSystemRepresentation, strerror(errno)); return 6;
     }
     if (is_dump) fprintf(stderr, "Backup: %s\nReport: %s\n", output.fileSystemRepresentation, report_path.fileSystemRepresentation);
@@ -169,10 +177,10 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
     @try {
         if (!load_api()) @throw @"IOAVService API unavailable. This version requires Apple Silicon.";
         NSArray *inventory = displays();
+        if (!inventory) @throw @"Could not enumerate display services.";
         report[@"displays"] = inventory;
         if ([command isEqualToString:@"list"]) {
-            NSData *json = [NSJSONSerialization dataWithJSONObject:inventory options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:NULL];
-            fwrite(json.bytes, 1, json.length, stdout); puts("");
+            if (!print_display_list(inventory)) { exit_code = 6; @throw @"Could not write display list to stdout."; }
             if (!inventory.count) fprintf(stderr, "No external IOAV displays found.\n");
             exit_code = 0;
         } else {
@@ -187,6 +195,8 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
             if (matches.count != 1) @throw @"Could not select a unique Kuycon G32X. Run list and specify --service if multiple units are connected. Use Terminal outside the sandbox.";
             NSDictionary *target = matches[0];
             report[@"display"] = target;
+            if (![command isEqualToString:@"probe"] && ![target[@"registry_path"] length])
+                @throw @"A stable connector path is required to reconnect after a reset.";
             fprintf(stderr, "Display: %s, service %s\n", [target[@"name"] UTF8String], [target[@"service_id"] UTF8String]);
             NSString *lock_key = target[@"registry_path"] ?: target[@"edid_sha256"];
             NSString *lock_hash = sha_data([lock_key dataUsingEncoding:NSUTF8StringEncoding]);
@@ -262,13 +272,24 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                 else {
                     if (!flash.capacity || flash.capacity < 0x200000)
                         @throw @"Capacity not verified for this G32X flash ID. ID recorded; skipping the assumed 2 MiB read.";
+                    RtkSfdpInfo sf = {0};
+                    int sf_rc = rtk_read_sfdp(&session, &sf);
+                    if (sf_rc)
+                        report[@"sfdp_read_error"] = session.error[0] ?
+                            [NSString stringWithUTF8String:session.error] : @"Unreadable SFDP table";
+                    if (!sf_rc || sf.supported) {
+                        report_sfdp(report, &sf);
+                        if (sf_rc) [report removeObjectForKey:@"sfdp_tables"]; /* Partial vendor capture. */
+                        const char *error = rtk_sfdp_capacity_error(&sf, flash.capacity);
+                        if (error) @throw [NSString stringWithUTF8String:error];
+                    }
                     exit_code = 5;
                     /* Compare single-byte and chosen-size reads before a full
                      * dump. This catches API framing/offset quirks that could
                      * otherwise repeat deterministically in both full passes. */
                     ReadSample single = {0}, block = {0};
                     if (rtk_read_region(&session, 0, 256, 1, sample_sink, &single) ||
-                        rtk_read_region(&session, 0, 256, chunk, sample_sink, &block))
+                        rtk_read_region(&session, 0, 256, MAX(chunk, 2u), sample_sink, &block))
                         @throw [NSString stringWithUTF8String:session.error];
                     if (single.used != 256 || block.used != 256 || memcmp(single.bytes, block.bytes, 256))
                         @throw @"Byte and block reads differ for the first 256 bytes. Full dump did not start.";
@@ -279,10 +300,20 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                     if (!image) { exit_code = 6; @throw @"Out of memory allocating dump buffer."; }
                     DumpSink sink = {.fd = dump_fd, .capacity = flash.capacity, .image = image.mutableBytes};
                     NSString *first_hash = nil;
+                    size_t reference_chunk = backup_reference_chunk(chunk);
+                    report[@"backup_read_chunks"] = @[@(chunk), @(reference_chunk)];
                     for (unsigned pass = 1; pass <= 2; ++pass) {
                         sink.pass = pass; sink.done = 0; sink.file_error = false; sink.error[0] = 0; sink.last_progress = milliseconds(NULL);
                         CC_SHA256_Init(&sink.hash);
-                        int r = rtk_read_region(&session, 0, flash.capacity, chunk, dump_sink, &sink);
+                        int r;
+                        if (pass == 1) {
+                            r = rtk_read_region(&session, 0, flash.capacity, chunk, dump_sink, &sink);
+                        } else {
+                            /* Shift the FIFO restart addresses as well as the transfer length. */
+                            r = rtk_read_region(&session, 0, RTK_REFERENCE_PREFIX, reference_chunk, dump_sink, &sink) ||
+                                rtk_read_region(&session, RTK_REFERENCE_PREFIX, flash.capacity - RTK_REFERENCE_PREFIX,
+                                                reference_chunk, dump_sink, &sink);
+                        }
                         report[[NSString stringWithFormat:@"pass%u_bytes", pass]] = @(sink.done);
                         unsigned char digest[CC_SHA256_DIGEST_LENGTH];
                         CC_SHA256_Final(digest, &sink.hash);
@@ -291,6 +322,7 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                             if (sink.file_error) exit_code = 6;
                             @throw (sink.error[0] ? [NSString stringWithUTF8String:sink.error] : [NSString stringWithUTF8String:session.error]);
                         }
+                        if (sink.done != flash.capacity) @throw @"Incomplete full-flash read.";
                         if (pass == 1) {
                             first_hash = hash; report[@"sha256"] = hash;
                             if (fsync(dump_fd)) { exit_code = 6; @throw @"Could not synchronize the dump to disk."; }
@@ -310,15 +342,6 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                     }
                     report[@"dump_file"] = output;
                     report[@"dump_verified"] = @YES;
-                    RtkSfdpInfo sf;
-                    if (!rtk_read_sfdp(&session, &sf)) {
-                        report_sfdp(report, &sf);
-                    } else {
-                        /* The verified backup is already on disk. SFDP is optional metadata. */
-                        report[@"sfdp_read_error"] = session.error[0] ?
-                            [NSString stringWithUTF8String:session.error] : @"Unreadable SFDP table";
-                        fprintf(stderr, "SFDP unavailable. Offline planning can still show estimates.\n");
-                    }
                     printf("Dump saved: %s\nSHA-256: %s\n", output.fileSystemRepresentation, first_hash.UTF8String);
                     exit_code = interrupted ? 130 : 0;
                 }
@@ -351,7 +374,7 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
         if (trace) fclose(trace);
         if (native.service) CFRelease(native.service);
         if (native.identity) CFRelease(native.identity);
-        if (native.registry_lock_fd >= 0) { close(native.legacy_lock_fd); close(native.registry_lock_fd); }
+        release_service_lock(&native);
         if (lock_fd >= 0) close(lock_fd);
         if (display_awake != kIOPMNullAssertionID) pm_release_assertion(display_awake);
         if (system_awake != kIOPMNullAssertionID) pm_release_assertion(system_awake);
@@ -364,14 +387,9 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
         report[@"success"] = (exit_code == 0 ? @YES : @NO);
         report[@"exit_code"] = @(exit_code);
         report[@"finished_utc"] = utc_now();
-        if (report_fd >= 0) {
-            NSError *error = nil;
-            NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:&error];
-            if (!json || write_all(report_fd, json.bytes, json.length) || write_all(report_fd, "\n", 1) || fsync(report_fd)) {
-                fprintf(stderr, "Could not finalize the JSON report.\n");
-                if (!exit_code) exit_code = 6;
-            }
-            close(report_fd);
+        if (report_fd >= 0 && !finish_report(report_fd, report_partial, report_path, report)) {
+            fprintf(stderr, "Could not finalize the JSON report.\n");
+            if (!exit_code) exit_code = 6;
         }
     }
     return exit_code;

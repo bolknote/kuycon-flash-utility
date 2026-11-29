@@ -1,4 +1,5 @@
 #include "rtk_read.h"
+#include "rtk_fifo.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -192,8 +193,7 @@ int rtk_read_region(RtkSession *s, uint32_t offset, uint32_t length,
         uint8_t dummy;
         if (read_reg(s, 0x70, &dummy)) return -1;
         for (uint32_t n = 0; n < count;) {
-            size_t amount = count - n;
-            if (amount > chunk) amount = chunk;
+            size_t amount = rtk_fifo_chunk(count - n, chunk);
             if (read_bytes(s, 0x70, data, amount)) return -1;
             if (sink(context, offset + done + n, data, amount))
                 return fail(s, "Dump consumer failed at offset %06X.", offset + done + n);

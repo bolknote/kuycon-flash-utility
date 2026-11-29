@@ -9,9 +9,9 @@ Hardware tests used one Kuycon G32X with a Realtek RTD2738 controller, connected
 | Operation | Physical G32X | Software model |
 | --- | --- | --- |
 | Identify the flash | Read JEDEC ID `C2 20 15`. The chip’s SFDP table reported 2 MiB of storage and a 4 KiB erase unit. | Checked profile selection and rejection of conflicting chip data. |
-| Back up the main flash | Read all 2 MiB twice. Both reads matched byte for byte and produced the same SHA-256. The monitor returned to normal mode. | Checked verification, cancellation and partial files. |
+| Back up the main flash | An earlier build read all 2 MiB twice with the same block size. The reads matched byte for byte and by SHA-256. The monitor returned to normal mode. | The current build compares single-byte and block transfers across the entire chip. Tests caught repeatable corruption past the initial sample and at the last byte. |
 | Write a firmware update | **Untested** | Erased and programmed changed units, preserved the settings bank, verified the full image and restored write protection. |
-| Roll back a failed write | **Untested** | Restored the original image after simulated errors and blocked a restart when verification failed. |
+| Roll back a failed write | **Untested** | Restored the remaining sectors after a local defect, stopped further writes on a disconnect or chip change, and withheld restart for an unverified image. |
 
 Recovery after a power cut, other G32X hardware revisions and other macOS versions remain unverified. The hardware record includes the backup hash and the flash parameters reported by the tested unit. [Hardware test record](docs/g32x-hardware-results.txt)
 
@@ -49,7 +49,7 @@ Obtain a firmware image for your exact G32X hardware revision from your supplier
 ./utility/build/g32x-flash plan candidate.bin --from-dump backup.bin --report plan.json
 ```
 
-When the erase geometry is known, `plan.json` lists the offsets and total bytes that the update would erase. The plan preserves settings bank `0x1A` by default.
+When the backup’s own report establishes the erase size, `plan.json` lists the offsets and total bytes that the update would erase. For older backups with unknown geometry, the planner gives estimates for 4 KiB and 64 KiB erase units. The plan preserves settings bank `0x1A` by default.
 
 ## Write an update (experimental)
 

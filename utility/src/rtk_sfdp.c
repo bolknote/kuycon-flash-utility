@@ -62,12 +62,15 @@ int rtk_flash_parse_sfdp(const uint8_t header[16], const uint8_t *bfpt,
             uint32_t dw2 = (uint32_t)bfpt[4] | ((uint32_t)bfpt[5] << 8) |
                            ((uint32_t)bfpt[6] << 16) | ((uint32_t)bfpt[7] << 24);
             if ((dw2 & 0x80000000u) == 0) {
-                uint64_t bytes = ((uint64_t)dw2 + 1u) / 8u;
-                if ((dw2 & 7u) == 7u && bytes <= UINT32_MAX) out->density_bytes = (uint32_t)bytes;
+                if ((dw2 & 7u) == 7u) out->density_bytes = (dw2 + 1u) / 8u;
+                else out->density_error = "SFDP density is not a whole number of bytes.";
             } else {
                 uint32_t exp = dw2 & 0x7fffffffu;
-                if (exp >= 3 && exp < 35)
-                    out->density_bytes = UINT32_C(1) << (exp - 3u);
+                /* JESD216 DW2 reserves the exponential encoding for N >= 32.
+                 * N >= 35 would require at least 2^32 bytes in our byte count. */
+                if (exp < 32) out->density_error = "SFDP density exponent N is below the JESD216 minimum of 32.";
+                else if (exp > 34) out->density_error = "SFDP density exceeds the supported 32-bit byte count.";
+                else out->density_bytes = UINT32_C(1) << (exp - 3u);
             }
         }
         if (bfpt_len >= 36) {
@@ -85,13 +88,21 @@ int rtk_flash_parse_sfdp(const uint8_t header[16], const uint8_t *bfpt,
                     }
                 }
             }
-            if (out->major_rev == 1 && out->bfpt_major == 1 && out->bfpt_dwords >= 9 &&
+            if (out->density_bytes && out->major_rev == 1 && out->bfpt_major == 1 && out->bfpt_dwords >= 9 &&
                 out->dword1_4k_uniform && out->dword1_4k_opcode == 0x20u &&
                 has_4k_20 && !conflict_20)
                 out->erase_4k_20_confirmed = true;
         }
     }
     return 0;
+}
+
+const char *rtk_sfdp_capacity_error(const RtkSfdpInfo *sf, uint32_t capacity) {
+    if (!sf->supported) return NULL;
+    if (sf->density_error) return sf->density_error;
+    if (!sf->density_bytes) return "SFDP density is missing from the basic parameter table.";
+    if (sf->density_bytes != capacity) return "SFDP density conflicts with JEDEC capacity.";
+    return NULL;
 }
 
 int rtk_sfdp_read(RtkSfdpReadPair read_pair, void *context, RtkSfdpInfo *out) {
