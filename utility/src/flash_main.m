@@ -143,91 +143,105 @@ static bool read_saved_sfdp(NSDictionary *metadata, uint32_t capacity, RtkSfdpIn
     return true;
 }
 
+static NSDictionary *read_backup_sidecar(NSString *path, NSString *hash, uint32_t capacity) {
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) && errno == ENOENT) return nil;
+    NSDictionary *manifest = read_report(path);
+    bool writer = [manifest[@"command"] isEqual:@"flash"];
+    if ((!writer && ![manifest[@"command"] isEqual:@"dump"]) ||
+        ![manifest[writer ? @"backup_sha256" : @"sha256"] isEqual:hash] ||
+        !json_uint_is(manifest[@"capacity_bytes"], capacity))
+        @throw @"The adjacent backup report does not match the supplied dump.";
+    if (json_bool_is(manifest[writer ? @"backup_verified" : @"dump_verified"], true)) return manifest;
+
+    /* A completed fast capture is suitable for an offline comparison. */
+    if (writer || !json_bool_is(manifest[@"dump_verified"], false) ||
+        ![manifest[@"backup_verification_method"] isEqual:@"two_block_sizes"] ||
+        !json_bool_is(manifest[@"two_full_reads_identical"], true) ||
+        !json_bool_is(manifest[@"g32x_firmware_markers_found"], true) ||
+        ![manifest[@"verification_sha256"] isEqual:hash] ||
+        ![manifest[@"dump_file"] isKindOfClass:NSString.class] || ![manifest[@"dump_file"] length])
+        @throw @"The adjacent backup report does not describe a completed capture.";
+    return manifest;
+}
+
+static void cross_check_reports(NSDictionary *first, NSDictionary *other,
+                                const RtkSfdpInfo *a, const RtkSfdpInfo *b) {
+    id left = first[@"display"], right = other[@"display"];
+    uint8_t left_edid[32], right_edid[32];
+    if (![left isKindOfClass:NSDictionary.class] || ![right isKindOfClass:NSDictionary.class] ||
+        !read_hex(left[@"edid_sha256"], left_edid, sizeof(left_edid)) ||
+        !read_hex(right[@"edid_sha256"], right_edid, sizeof(right_edid)) ||
+        memcmp(left_edid, right_edid, sizeof(left_edid)) ||
+        [first[@"jedec_id"] caseInsensitiveCompare:other[@"jedec_id"]] != NSOrderedSame)
+        @throw @"Display or chip identity differs between reports.";
+    NSString *left_port = left[@"registry_path"], *right_port = right[@"registry_path"];
+    if ((left_port && ![left_port isKindOfClass:NSString.class]) ||
+        (right_port && ![right_port isKindOfClass:NSString.class]) ||
+        (left_port.length && right_port.length && ![left_port isEqual:right_port]))
+        @throw @"Display connector differs between reports.";
+
+    if (!first[@"sfdp_supported"] || !other[@"sfdp_supported"]) return;
+    if (a->supported != b->supported ||
+        (first[@"sfdp_header_hex"] && other[@"sfdp_header_hex"] &&
+         memcmp(a->raw_header, b->raw_header, sizeof(a->raw_header))))
+        @throw @"SFDP differs between reports.";
+    for (size_t i = 0; i < MIN(a->table_count, b->table_count); ++i)
+        if (!same_sfdp_table(&a->tables[i], &b->tables[i]))
+            @throw @"SFDP differs between reports.";
+}
+
 static uint32_t offline_erase_unit(NSString *dump, NSString *status_path, NSString *hash,
                                    uint32_t capacity, const RtkFlashProfile *marked,
                                    NSMutableDictionary *report) {
-    NSDictionary *manifest = nil;
-    for (NSString *suffix in @[@".json", @".flash.json"]) {
-        NSString *path = [dump stringByAppendingString:suffix];
-        if (![NSFileManager.defaultManager fileExistsAtPath:path]) continue;
-        manifest = read_report(path);
-        bool writer = [manifest[@"command"] isEqual:@"flash"];
-        if ((!writer && ![manifest[@"command"] isEqual:@"dump"]) ||
-            ![manifest[writer ? @"backup_sha256" : @"sha256"] isEqual:hash] ||
-            !json_uint_is(manifest[@"capacity_bytes"], capacity))
-            @throw @"The adjacent backup report does not match the supplied dump.";
-        bool verified = json_bool_is(manifest[writer ? @"backup_verified" : @"dump_verified"], true);
-        if (!verified) {
-            /* A completed fast capture is suitable for an offline comparison. */
-            if (writer || !json_bool_is(manifest[@"dump_verified"], false) ||
-                ![manifest[@"backup_verification_method"] isEqual:@"two_block_sizes"] ||
-                !json_bool_is(manifest[@"two_full_reads_identical"], true) ||
-                !json_bool_is(manifest[@"g32x_firmware_markers_found"], true) ||
-                ![manifest[@"verification_sha256"] isEqual:hash] ||
-                ![manifest[@"dump_file"] isKindOfClass:NSString.class] || ![manifest[@"dump_file"] length])
-                @throw @"The adjacent backup report does not describe a completed capture.";
-            print_cli_text(STDERR_FILENO, @"Planning from a fast capture. The full dump has no bytewise verification.\n");
-            check_interrupted();
-        }
-        report[@"source_dump_verified"] = @(verified);
-        break;
-    }
+    NSDictionary *reader = read_backup_sidecar([dump stringByAppendingString:@".json"], hash, capacity);
+    NSDictionary *writer = read_backup_sidecar([dump stringByAppendingString:@".flash.json"], hash, capacity);
     NSDictionary *status = status_path ? read_report(status_path) : nil;
     if (status && (![status[@"command"] isEqual:@"status"] || !json_bool_is(status[@"success"], true) ||
                    !json_uint_is(status[@"capacity_bytes"], capacity)))
         @throw @"Expected a successful status report of matching capacity.";
-    NSDictionary *metadata = status ?: manifest;
-    uint8_t id_bytes[3];
-    if (metadata && (!read_hex(metadata[@"jedec_id"], id_bytes, sizeof(id_bytes)) ||
-                     rtk_flash_classify(id_bytes, NULL) != capacity ||
-                     (marked && memcmp(marked->jedec, id_bytes, sizeof(id_bytes)))))
-        @throw @"Reported JEDEC ID conflicts with the dump capacity or marked chip.";
-    if (status) {
-        report[@"status_metadata_consistent"] = @NO;
-        if (manifest) {
-            id md = manifest[@"display"], sd = status[@"display"];
-            uint8_t backup_edid[32], status_edid[32], backup_id[3];
-            if (![md isKindOfClass:NSDictionary.class] || ![sd isKindOfClass:NSDictionary.class] ||
-                !read_hex(md[@"edid_sha256"], backup_edid, sizeof(backup_edid)) ||
-                !read_hex(sd[@"edid_sha256"], status_edid, sizeof(status_edid)) ||
-                memcmp(backup_edid, status_edid, sizeof(backup_edid)) ||
-                !read_hex(manifest[@"jedec_id"], backup_id, sizeof(backup_id)) ||
-                memcmp(backup_id, id_bytes, sizeof(backup_id)))
-                @throw @"Status report identity differs from the verified dump report.";
-            NSString *backup_port = md[@"registry_path"], *status_port = sd[@"registry_path"];
-            if ((backup_port && ![backup_port isKindOfClass:NSString.class]) ||
-                (status_port && ![status_port isKindOfClass:NSString.class]) ||
-                (backup_port.length && status_port.length && ![backup_port isEqual:status_port]))
-                @throw @"Status report connector differs from the verified dump report.";
+    if (status) report[@"status_metadata_consistent"] = @NO;
+
+    /* Compare every pair. A legacy report may lack a connector or vendor
+     * table that is present in both of the other reports. */
+    NSDictionary *sources[] = {reader, writer, status};
+    enum { count = sizeof(sources) / sizeof(sources[0]) };
+    RtkSfdpInfo captures[count] = {0};
+    uint32_t unit = 0;
+    bool verified = false;
+    for (size_t i = 0; i < count; ++i) {
+        NSDictionary *metadata = sources[i];
+        if (!metadata) continue;
+        uint8_t id_bytes[3];
+        if (!read_hex(metadata[@"jedec_id"], id_bytes, sizeof(id_bytes)) ||
+            rtk_flash_classify(id_bytes, NULL) != capacity ||
+            (marked && memcmp(marked->jedec, id_bytes, sizeof(id_bytes))))
+            @throw @"Reported JEDEC ID conflicts with the dump capacity or marked chip.";
+
+        RtkSfdpInfo *sf = &captures[i];
+        bool have_sfdp = read_saved_sfdp(metadata, capacity, sf);
+        for (size_t j = 0; j < i; ++j)
+            if (sources[j]) cross_check_reports(sources[j], metadata, &captures[j], sf);
+        if (have_sfdp && marked && rtk_flash_check_marking(marked, sf, capacity) == RTK_MARKING_CONFLICT)
+            @throw @"Marked profile conflicts with the saved SFDP.";
+
+        /* Only a sidecar bound to these dump bytes can supply geometry. */
+        if (metadata == status) continue;
+        NSString *key = [metadata[@"command"] isEqual:@"flash"] ? @"backup_verified" : @"dump_verified";
+        if (json_bool_is(metadata[key], true)) verified = true;
+        if (have_sfdp) unit = rtk_sfdp_uniform_erase20(sf, capacity);
+    }
+    if (reader || writer) {
+        if (status) report[@"status_metadata_consistent"] = @YES;
+        report[@"source_dump_verified"] = @(verified);
+        if (!verified) {
+            print_cli_text(STDERR_FILENO, @"Planning from a fast capture. The full dump has no bytewise verification.\n");
+            check_interrupted();
         }
     }
-
-    RtkSfdpInfo backup_sf, status_sf;
-    bool have_backup = read_saved_sfdp(manifest, capacity, &backup_sf);
-    bool have_status = read_saved_sfdp(status, capacity, &status_sf);
-    if (have_backup && have_status) {
-        if (backup_sf.supported != status_sf.supported ||
-            (manifest[@"sfdp_header_hex"] && status[@"sfdp_header_hex"] &&
-             memcmp(backup_sf.raw_header, status_sf.raw_header, sizeof(backup_sf.raw_header))))
-            @throw @"Status report SFDP differs from the verified dump report.";
-        for (size_t i = 0; i < MIN(backup_sf.table_count, status_sf.table_count); ++i)
-            if (!same_sfdp_table(&backup_sf.tables[i], &status_sf.tables[i]))
-                @throw @"Status report SFDP differs from the verified dump report.";
-    }
-
-    /* Identical G32Xs can share EDID and JEDEC, even on a reused connector.
-     * The sidecar's full-array hash binds its geometry to these dump bytes.
-     * A separate status capture can expose conflicts but cannot supply that binding. */
-    if (status && manifest) report[@"status_metadata_consistent"] = @YES;
-    if (marked && ((have_backup && rtk_flash_check_marking(marked, &backup_sf, capacity) == RTK_MARKING_CONFLICT) ||
-                   (have_status && rtk_flash_check_marking(marked, &status_sf, capacity) == RTK_MARKING_CONFLICT)))
-        @throw @"Marked profile conflicts with the saved SFDP.";
-    if (have_backup) {
-        uint32_t unit = rtk_sfdp_uniform_erase20(&backup_sf, capacity);
-        if (unit) {
-            report[@"geometry_source"] = @"backup_report";
-            return unit;
-        }
+    if (unit) {
+        report[@"geometry_source"] = @"backup_report";
+        return unit;
     }
     if (status && !marked)
         print_cli_text(STDERR_FILENO, @"The separate status capture cannot establish erase geometry for this dump.\n");
@@ -329,7 +343,7 @@ static void flash_progress_cb(void *ctx, uint32_t sector, uint32_t done, uint32_
 }
 
 static void usage(FILE *out) {
-    fputs("g32x-flash 0.1 — Kuycon G32X SPI NOR flasher (macOS 13+, Intel and Apple Silicon)\n"
+    fputs("g32x-flash " G32X_VERSION " — Kuycon G32X SPI NOR flasher (macOS 13+, Intel and Apple Silicon)\n"
           "\n"
           "  g32x-flash firmware.bin    back up, update and verify a G32X\n"
           "  g32x-flash list\n"
@@ -359,7 +373,7 @@ static void usage(FILE *out) {
 
 static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
     if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "help")) { usage(stdout); return 0; }
-    if (!strcmp(argv[1], "--version")) { puts("g32x-flash 0.1"); return 0; }
+    if (!strcmp(argv[1], "--version")) { puts("g32x-flash " G32X_VERSION); return 0; }
     NSString *command = [NSString stringWithUTF8String:argv[1]];
     int first_option = 2;
     NSMutableDictionary<NSString *, NSString *> *options = [NSMutableDictionary new];
@@ -446,7 +460,7 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
         usage(stderr); return 2;
     }
     if (is_plan && (!options[@"--image"] || options[@"--backup"] || options[@"--write-chunk"] ||
-                    confirm_flash || (options[@"--from-dump"] && options[@"--service"]))) {
+                    confirm_flash || (options[@"--from-dump"] && (options[@"--service"] || options[@"--trace"])))) {
         usage(stderr); return 2;
     }
     if (options[@"--status-report"] && !(is_plan && options[@"--from-dump"])) { usage(stderr); return 2; }
@@ -564,12 +578,18 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
     if (!overwrite_settings && (is_plan || is_flash)) {
         preserves[preserve_count++] = (RtkFlashRange){G32X_SETTINGS_BANK_OFFSET, G32X_BANK_SIZE};
     }
-    for (size_t i = 0; i < custom_range_count; ++i) preserves[preserve_count++] = custom_ranges[i];
+    for (size_t i = 0; i < custom_range_count; ++i) {
+        RtkFlashRange range = custom_ranges[i];
+        if (range.offset + range.length > fw_image.length) {
+            fprintf(stderr, "Preserve range out of bounds for image size.\n");
+            return 2;
+        }
+        preserves[preserve_count++] = range;
+    }
 
     int report_fd = -1, backup_fd = -1, lock_fd = -1;
     IOPMAssertionID display_awake = kIOPMNullAssertionID;
     IOPMAssertionID system_awake = kIOPMNullAssertionID;
-    FILE *trace = NULL;
     NSArray<NSString *> *guards = nil;
     NSMutableArray<NSString *> *owned_guards = [NSMutableArray new];
     install_signal_handlers();
@@ -579,7 +599,7 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
         return interrupted ? 130 : 6;
     }
 
-    NSMutableDictionary *report = [@{@"tool_version": @"0.1", @"command": command,
+    NSMutableDictionary *report = [@{@"tool_version": @G32X_VERSION, @"command": command,
                                     @"started_utc": utc_now(), @"i2c_address_7bit": @74,
                                     @"success": @NO} mutableCopy];
     Native native = {.registry_lock_fd = -1, .delay_us = delay};
@@ -654,17 +674,9 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                 check_interrupted();
                 exit_code = 0;
             } else {
-                NSMutableArray *matches = [NSMutableArray new];
-                for (NSDictionary *d in inventory) {
-                    if (![d[@"edid_valid"] boolValue] || ![d[@"ioav_openable"] boolValue] ||
-                        ![d[@"name"] localizedCaseInsensitiveContainsString:@"G32X"] ||
-                        ![d[@"manufacturer"] isEqualToString:@"KUY"]) continue;
-                    if (service_filter && [d[@"registry_id"] unsignedLongLongValue] != service_filter) continue;
-                    [matches addObject:d];
-                }
-                if (matches.count != 1)
+                NSDictionary *target = select_g32x(inventory, service_filter);
+                if (!target)
                     @throw @"Could not select a unique Kuycon G32X. Run list and specify --service if needed.";
-                NSDictionary *target = matches[0];
                 report[@"display"] = target;
                 NSString *lock_key = target[@"registry_path"];
                 if (!lock_key.length) @throw @"A stable connector path is required to reconnect after a reset.";
@@ -694,9 +706,8 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
                 if (trace_path) {
                     int fd = reserve_file(trace_path);
                     if (fd < 0) { exit_code = 6; @throw @"Could not create trace file."; }
-                    trace = fdopen(fd, "w");
-                    if (!trace) { close(fd); exit_code = 6; @throw @"Could not open trace file."; }
-                    native.trace = trace;
+                    native.trace = fdopen(fd, "w");
+                    if (!native.trace) { close(fd); exit_code = 6; @throw @"Could not open trace file."; }
                 }
                 if (is_flash) {
                     struct stat info;
@@ -799,35 +810,28 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
 
                         if (!varied_sample(s1, sizeof(s1)))
                             @throw @"Uniform flash sample. Cannot verify the backup read path.";
-                        /* Read full current flash (and verify with second pass before flashing). */
-                        if (is_flash)
-                            print_cli_text(STDERR_FILENO, [NSString stringWithFormat:
-                                @"Reading the full %u-byte backup in block and bytewise passes.\n", chip.capacity]);
+                        print_cli_text(STDERR_FILENO, [NSString stringWithFormat:
+                            @"Reading all %u bytes in block and bytewise passes.\n", chip.capacity]);
                         NSMutableData *current = [NSMutableData dataWithLength:chip.capacity];
                         if (!current) { exit_code = 6; @throw @"Out of memory allocating flash buffer."; }
                         MemSink cur_sink = {current.mutableBytes, chip.capacity, 0};
                         if (rtk_flash_read_region(&session, 0, chip.capacity, read_chunk, mem_sink, &cur_sink))
                             @throw [NSString stringWithUTF8String:session.error];
+                        if (cur_sink.done != chip.capacity) @throw @"Incomplete full-flash read.";
                         if (!g32x_markers(current))
                             @throw @"Current flash lacks the G32X firmware markers. Aborting before backup publication.";
+                        NSArray *chunks = @[@(read_chunk), @(backup_reference_chunk(read_chunk))];
+                        if (is_flash) {
+                            report[@"backup_read_chunks"] = chunks;
+                            report[@"backup_verification_method"] = @"bytewise_and_block";
+                        }
+                        if (rtk_flash_verify_reference(&session, current.bytes, chip.capacity, read_chunk))
+                            @throw [NSString stringWithFormat:@"%@ failed verification. %s",
+                                    is_flash ? @"The pre-flash reads" : @"The live plan reads", session.error];
                         NSString *cur_sha = sha_data(current);
                         report[@"current_sha256"] = cur_sha;
 
                         if (is_flash) {
-                            /* Double-read verify current flash and save verified backup BEFORE any write! */
-                            NSMutableData *verify_cur = [NSMutableData dataWithLength:chip.capacity];
-                            if (!verify_cur) { exit_code = 6; @throw @"Out of memory allocating verify buffer."; }
-                            MemSink ver_sink = {verify_cur.mutableBytes, chip.capacity, 0};
-                            size_t reference_chunk = backup_reference_chunk(read_chunk);
-                            report[@"backup_read_chunks"] = @[@(read_chunk), @(reference_chunk)];
-                            report[@"backup_verification_method"] = @"bytewise_and_block";
-                            if (rtk_flash_read_region(&session, 0, RTK_REFERENCE_PREFIX, reference_chunk, mem_sink, &ver_sink) ||
-                                rtk_flash_read_region(&session, RTK_REFERENCE_PREFIX, chip.capacity - RTK_REFERENCE_PREFIX,
-                                                      reference_chunk, mem_sink, &ver_sink))
-                                @throw [NSString stringWithUTF8String:session.error];
-                            if (cur_sink.done != chip.capacity || ver_sink.done != chip.capacity ||
-                                memcmp(current.bytes, verify_cur.bytes, chip.capacity) != 0)
-                                @throw @"Two pre-flash reads of current flash differ; aborting before any write.";
                             if (write_all(backup_fd, current.bytes, current.length) || fsync(backup_fd) ||
                                 publish_file(backup_partial, backup_path, report)) {
                                 exit_code = 6; @throw @"Could not save verified pre-flash backup; aborting before any write.";
@@ -969,7 +973,7 @@ static int g32x_flash_main(int argc, const char *argv[]) { @autoreleasepool {
         report[@"service_reopens_after_reset"] = @(native.service_reopens);
         if (native.last_error[0]) report[@"last_transport_error"] = [NSString stringWithUTF8String:native.last_error];
         close_partial_file(backup_fd, backup_partial);
-        if (trace) fclose(trace);
+        finish_trace(&native, report, &exit_code);
         if (native.service) CFRelease(native.service);
         if (native.identity) CFRelease(native.identity);
         release_service_lock(&native);

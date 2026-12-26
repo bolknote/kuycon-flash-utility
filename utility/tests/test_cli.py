@@ -22,6 +22,11 @@ import unittest
 BUILD = Path(__file__).resolve().parents[1] / 'build'
 TEST_MAIN = Path(os.environ.get('G32X_TEST_MAIN', BUILD / 'test_main')).resolve()
 TEST_FLASH = Path(os.environ.get('G32X_TEST_FLASH_MAIN', BUILD / 'test_flash_main')).resolve()
+VERSION = (BUILD.parent / 'VERSION').read_text().strip()
+if (BUILD.parent.parent / '.git').exists():
+    revision = subprocess.check_output(['git', 'rev-parse', '--short=12', 'HEAD'],
+                                       cwd=BUILD.parent, text=True).strip()
+    VERSION += '+' + revision
 
 
 def run_bin(binary, *args, env=None, cwd=None):
@@ -142,7 +147,7 @@ class TestDumpCLI(unittest.TestCase):
             self.assertIn(b'g32x-dump', res.stdout)
         res = run_bin(TEST_MAIN, '--cli', '--version')
         self.assertEqual(res.returncode, 0)
-        self.assertEqual(res.stdout.strip(), b'g32x-dump 0.1')
+        self.assertEqual(res.stdout.strip(), f'g32x-dump {VERSION}'.encode())
 
     def test_rejects_invalid_and_forbidden_arguments_before_device_access(self):
         cases = [
@@ -216,7 +221,7 @@ class TestFlashCLI(unittest.TestCase):
         self.assertEqual(run_bin(TEST_FLASH, '--cli', '--help').returncode, 0)
         res = run_bin(TEST_FLASH, '--cli', '--version')
         self.assertEqual(res.returncode, 0)
-        self.assertEqual(res.stdout.strip(), b'g32x-flash 0.1')
+        self.assertEqual(res.stdout.strip(), f'g32x-flash {VERSION}'.encode())
         for args in [
             ('flash',),
             ('flash', '--image', 'a.bin', '--backup', 'b.bin'),
@@ -225,6 +230,7 @@ class TestFlashCLI(unittest.TestCase):
             ('flash', '--image', 'a.bin', '--backup', 'b.bin', '--confirm-flash', '--fast'),
             ('plan',),
             ('plan', '--image', 'a.bin', '--confirm-flash'),
+            ('plan', 'a.bin', '--from-dump', 'b.bin', '--trace', 'unused.jsonl'),
             ('plan', '--image', 'a.bin', '--preserve-range', '0x1001:0x1000'),
         ]:
             with self.subTest(args=args):
@@ -562,6 +568,41 @@ class TestSavedSFDP(unittest.TestCase):
         self.assertEqual(report['i2c_writes'], 0)
         return result, report
 
+    def test_offline_plan_checks_both_backup_reports_and_status(self):
+        second = self.root / 'dump.bin.flash.json'
+        writer = dict(self.manifest, command='flash', backup_verified=True,
+                      backup_sha256=self.manifest['sha256'])
+        second.write_text(json.dumps(writer))
+        legacy = {key: value for key, value in self.manifest.items() if not key.startswith('sfdp_')}
+        for first in (legacy, self.manifest):
+            result, report = self.plan(first, status=self.manifest)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(report['source_dump_verified'])
+            self.assertTrue(report['status_metadata_consistent'])
+            self.assertEqual(report['erase_unit_bytes'], 4096)
+
+        old_chip = dict(legacy, sfdp_supported=False, sfdp_header_hex='ff' * 16)
+        result, report = self.plan(old_chip, model='MX25L1605')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('SFDP differs', report['error'])
+        self.assertNotIn('erase_offsets', report)
+
+        # A legacy first sidecar cannot mask a disagreement between the other two.
+        status = deepcopy(self.manifest)
+        status['sfdp_tables'][1]['data_hex'] = '00' * 16
+        result, report = self.plan(legacy, status=status)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('SFDP differs', report['error'])
+        self.assertFalse(report['status_metadata_consistent'])
+
+        other = dict(writer['display'], edid_sha256='a' * 64)
+        for bad in (dict(writer, display=other), dict(writer, backup_sha256='0' * 64),
+                    dict(writer, backup_verified=False), dict(writer, sfdp_tables=[])):
+            second.write_text(json.dumps(bad))
+            result, report = self.plan(self.manifest)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertNotIn('erase_offsets', report)
+
     def test_malformed_parameter_tables_fail_offline_planning(self):
         tables = self.manifest['sfdp_tables']
         for label, bad in [
@@ -789,6 +830,43 @@ class TestSavedSFDP(unittest.TestCase):
 
 
 class TestHostFailures(unittest.TestCase):
+    def test_help_and_reports_use_the_build_version(self):
+        self.assertRegex(VERSION, r'^\d+\.\d+\.\d+(?:\+[a-f0-9]{12,40})?$')
+        for binary, name in [(TEST_MAIN, 'g32x-dump'), (TEST_FLASH, 'g32x-flash')]:
+            with self.subTest(tool=name), tempfile.TemporaryDirectory() as tmp:
+                usage = run_bin(binary, '--cli', '--help')
+                self.assertTrue(usage.stdout.startswith(f'{name} {VERSION} '.encode()))
+                path = Path(tmp) / 'report.json'
+                result = run_bin(binary, '--cli', 'list', '--report', str(path))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(path.read_bytes())['tool_version'], VERSION)
+
+    def test_short_trace_fails_after_isp_cleanup_and_records_the_error(self):
+        for binary, command in [(TEST_MAIN, 'id'), (TEST_FLASH, 'status')]:
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                complete = Path(tmp) / 'complete.jsonl'
+                control = run_bin(binary, '--cli', command, '--trace', str(complete))
+                self.assertEqual(control.returncode, 0, control.stderr)
+                limit = complete.stat().st_size - 10
+
+                def limit_trace_size():
+                    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+                    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+                trace = Path(tmp) / 'short.jsonl'
+                path = Path(tmp) / 'report.json'
+                result = subprocess.run([binary, '--cli', command, '--trace', trace, '--report', path],
+                                        capture_output=True, timeout=10, preexec_fn=limit_trace_size,
+                                        env=dict(os.environ, LLVM_PROFILE_FILE=os.devnull))
+                self.assertEqual(result.returncode, 6, result.stderr)
+                self.assertLess(trace.stat().st_size, complete.stat().st_size)
+                report = json.loads(path.read_bytes())
+                self.assertTrue(report['reset_confirmed'])
+                self.assertFalse(report['success'])
+                self.assertEqual(report['exit_code'], 6)
+                self.assertIn('trace', report['trace_error'])
+                self.assertIn(report['trace_error'].encode(), result.stderr)
+
     def test_interrupt_after_report_reservation_publishes_cancellation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

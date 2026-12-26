@@ -10,8 +10,8 @@ Hardware tests used one Kuycon G32X with a Realtek RTD2738 controller, connected
 | --- | --- | --- |
 | Identify the flash | Read JEDEC ID `C2 20 15`. The chip’s SFDP table reported 2 MiB of storage and a 4 KiB erase unit. | Checked profile selection and rejection of conflicting chip data. |
 | Back up the main flash | An earlier build read all 2 MiB twice with the same block size. The reads matched byte for byte and by SHA-256. The monitor returned to normal mode. | The default backup caught repeatable block-read errors past the initial sample and at the last byte. Tests also cover fast diagnostic captures. |
-| Write a firmware update | **Untested** | Erased and programmed changed units, preserved the settings bank, verified the full image and restored write protection. |
-| Roll back a failed write | **Untested** | Restored the remaining sectors after a local defect, stopped further writes on a disconnect or chip change, and withheld restart for an unverified image. |
+| Write a firmware update | **Untested** | Preserved the settings bank, detected swapped bytes that passed block verification, stopped on loss of ISP mode and checked that write protection was restored. |
+| Roll back a failed write | **Untested** | Restored the remaining sectors after a local defect, stopped further writes on a disconnect or chip change, and withheld restart when either full read failed verification. |
 
 Recovery after a power cut, other G32X hardware revisions and other macOS versions remain unverified. The hardware record includes the backup hash and the flash parameters reported by the tested unit. [Hardware test record](docs/g32x-hardware-results.txt)
 
@@ -35,7 +35,7 @@ make -C utility test
 
 ## Back up a monitor
 
-Connect one G32X and choose a new output filename. The screen may briefly go blank when the controller enters in-system programming (ISP) mode. Keep the monitor powered and connected until the command finishes.
+Connect one G32X and choose a new output filename. The tools recognize the tested EDID product ID `12838` from manufacturer `KUY` with the name `Kuycon G32X` or `G32X`. The screen may go blank when the controller enters in-system programming (ISP) mode. Keep the monitor powered and connected until the command finishes.
 
 ```sh
 ./utility/build/g32x-dump dump --output backup.bin
@@ -57,11 +57,11 @@ When the backup’s own report establishes the erase size, `plan.json` lists the
 
 The plan also compares the raw files in 64 KiB banks. On the tested G32X, the supplier image and the backup matched in 31 of 32 banks. All 5,378 differing bytes were in bank `0x1A`. Keeping those settings reduced the planned erase to zero bytes. The image’s RCDTool `Big Bin CheckSum` was `16DB 4D6E`. Use this value to compare the candidate with a Windows report and SHA-256 to identify the complete file.
 
-An offline plan can use a completed fast capture. Its report records `source_dump_verified: false`. The writer always takes a fresh backup with full bytewise and block verification, including when the candidate appears to match the installed image.
+An offline plan can use a completed fast capture. Its report records `source_dump_verified: false`. If both `backup.bin.json` and `backup.bin.flash.json` exist, the planner checks both and stops if they disagree about the device or flash geometry.
 
 ## Write an update (experimental)
 
-A wrong image or an interrupted write can leave the monitor unusable. The following command asks for confirmation in Terminal and saves a fresh, verified backup before erasing flash.
+A wrong image or an interrupted write can leave the monitor unusable. The following command asks for confirmation in Terminal and saves a fresh, verified backup before erasing flash. Allow time for full block and bytewise reads before the update and again after writing or rolling back. A live preview without `--from-dump` also performs both reads.
 
 ```sh
 ./utility/build/g32x-flash candidate.bin

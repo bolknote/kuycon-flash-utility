@@ -22,6 +22,7 @@ typedef struct {
     bool change_sfdp_after_backup;
     uint32_t block_fault_offset;
     uint32_t block_fault_len;
+    uint32_t swap_pair_after_erase;
     bool load_api_ok, open_display_ok, invalidate_on_reset, reset_stuck;
     bool cancel_on_erase, stuck_fifo, corrupt_programmed_reads;
     uint64_t valid_token;
@@ -82,6 +83,16 @@ static IOReturn f_pm_create(CFStringRef t, IOPMAssertionLevel l, CFStringRef n, 
 }
 static IOReturn f_pm_release(IOPMAssertionID o) { (void)o; return kIOReturnSuccess; }
 
+/* A fault affecting both directions hides the swapped bytes from block readback. */
+static void swap_block_pair(uint32_t start, uint8_t *bytes, size_t length) {
+    uint32_t pair = fenv.swap_pair_after_erase;
+    if (!pair || !fenv.erases || start > pair || pair + 1 >= start + length) return;
+    size_t i = pair - start;
+    uint8_t first = bytes[i];
+    bytes[i] = bytes[i + 1];
+    bytes[i + 1] = first;
+}
+
 static IOReturn f_av_read(CFTypeRef svc, uint32_t addr, uint32_t reg, void *buf, uint32_t len) {
     (void)addr;
     ++fenv.reads; ++fenv.time_ms;
@@ -90,6 +101,7 @@ static IOReturn f_av_read(CFTypeRef svc, uint32_t addr, uint32_t reg, void *buf,
     uint8_t *out = buf;
     if (reg == 0x70) {
         if (fenv.stuck_fifo) { memset(out, 0xff, len); return kIOReturnSuccess; }
+        uint32_t start = fenv.cursor;
         for (uint32_t i = 0; i < len; ++i) {
             if (fenv.dummy) { out[i] = 0xdd; fenv.dummy = false; }
             else {
@@ -101,6 +113,7 @@ static IOReturn f_av_read(CFTypeRef svc, uint32_t addr, uint32_t reg, void *buf,
             }
             fenv.cursor = (fenv.cursor + 1u) & 0xffffffu;
         }
+        swap_block_pair(start, out, len);
         return kIOReturnSuccess;
     }
     out[0] = fenv.regs[reg & 0xff];
@@ -138,6 +151,7 @@ static IOReturn f_av_write(CFTypeRef svc, uint32_t addr, uint32_t reg, void *buf
                 size_t n = (size_t)fenv.regs[0x71] + 1u;
                 if (n != fenv.fifo_len || fenv.regs[0x6d] != 0x02) return kIOReturnError;
                 if ((fenv.sr1 & 0x3c) == 0) {
+                    swap_block_pair(a, fenv.fifo, n);
                     uint32_t base = a & ~0xffu, col = a & 0xffu;
                     for (size_t i = 0; i < n; ++i)
                         fenv.mem[(base | ((col + (uint32_t)i) & 0xffu)) % fenv.capacity] &= fenv.fifo[i];
@@ -308,6 +322,36 @@ UTEST(flash_cli, rejects_missing_confirm_octal_and_bad_ranges) {
     /* Zero I2C writes occurred. */
     UT_ASSERT_EQ_U64(fenv.writes, 0u);
     rm_dir(dir);
+}
+
+UTEST(flash_cli, invalid_preserves_fail_before_discovery_or_output_creation) {
+    reset_fenv();
+    NSString *dir = mk_tmp();
+    NSString *image = write_fw_file(dir, @"candidate.bin", fenv.mem, fenv.capacity, true, true);
+    NSString *backup = [dir stringByAppendingPathComponent:@"backup.bin"];
+    NSString *report = [dir stringByAppendingPathComponent:@"plan.json"];
+    fenv.load_api_ok = false;
+    for (NSString *range in @[@"0x200000:4096", @"0x1ff000:8192"]) {
+        UT_ASSERT_EQ_INT(run_flash_quiet(@[image, @"--backup", backup, @"--confirm-flash",
+                                          @"--preserve-range", @"0:4096", @"--preserve-range", range]), 2);
+        UT_ASSERT_EQ_INT(run_flash_quiet(@[@"plan", image, @"--report", report, @"--preserve-range", range]), 2);
+    }
+    UT_ASSERT(!fenv.reads && !fenv.writes && !fenv.resets);
+    UT_ASSERT_EQ_U64([NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil].count, 1);
+    rm_dir(dir);
+}
+
+UTEST(flash_identity, service_filter_cannot_override_the_edid_model) {
+    for (unsigned wrong_product = 0; wrong_product <= 1; ++wrong_product) {
+        reset_fenv();
+        NSMutableDictionary *display = [fenv_inv.firstObject mutableCopy];
+        if (wrong_product) display[@"product_id"] = @17777;
+        else display[@"name"] = @"Kuycon G32X2";
+        fenv_inv = @[display];
+        UT_ASSERT_EQ_INT(run_flash_quiet(@[@"status", @"--service", display[@"service_id"]]), 3);
+        UT_ASSERT_EQ_INT(run_flash_quiet(@[@"recover"]), 3);
+        UT_ASSERT(!fenv.reads && !fenv.writes && !fenv.resets);
+    }
 }
 
 UTEST(flash_flow, status_and_offline_and_live_plan_never_modify_flash) {
@@ -559,6 +603,21 @@ UTEST(flash_backup, implausible_reads_never_publish_or_erase) {
     }
 }
 
+UTEST(flash_flow, live_plan_rejects_a_block_fault_past_the_sample) {
+    for (NSString *chunk in @[@"1", @"128"]) {
+        reset_fenv();
+        NSString *dir = mk_tmp(), *report = [dir stringByAppendingPathComponent:@"plan.json"];
+        NSString *image = write_fw_file(dir, @"same.bin", fenv.mem, fenv.capacity, false, true);
+        fenv.block_fault_offset = 0x12005;
+        UT_ASSERT_EQ_INT(run_flash_quiet(@[@"plan", image, @"--read-chunk", chunk, @"--report", report]), 5);
+        NSDictionary *r = load_json(report);
+        UT_ASSERT_STR_CONTAINS([r[@"error"] UTF8String], "0x012005");
+        UT_ASSERT(!r[@"sectors_changed"] && !r[@"erase_offsets"] && !r[@"bank_comparison"]);
+        UT_ASSERT([r[@"reset_confirmed"] boolValue] && !fenv.unlock_attempts && !fenv.erases && !fenv.programs);
+        rm_dir(dir);
+    }
+}
+
 UTEST(flash_backup, deterministic_block_fault_cannot_become_a_rollback_source) {
     for (NSString *chunk in @[@"1", @"3", @"64", @"128", @"256"]) {
         reset_fenv();
@@ -612,6 +671,44 @@ UTEST(flash_backup, conflicting_or_invalid_density_blocks_even_an_identical_imag
         UT_ASSERT_STR_CONTAINS([r[@"error"] UTF8String], "density");
         UT_ASSERT(![r[@"backup_verified"] boolValue] && ![r[@"final_verify_matched"] boolValue]);
         UT_ASSERT(![NSFileManager.defaultManager fileExistsAtPath:bak] && !fenv.unlock_attempts && !fenv.erases);
+        rm_dir(dir);
+    }
+}
+
+UTEST(flash_flow, independent_readback_catches_symmetric_write_and_rollback_faults) {
+    for (unsigned corrupt_rollback = 0; corrupt_rollback <= 1; ++corrupt_rollback) {
+        reset_fenv();
+        const uint32_t pair = 0x12004;
+        fenv.swap_pair_after_erase = pair;
+        fenv.mem[pair] = 0xaa;
+        fenv.mem[pair + 1] = corrupt_rollback ? 0xbb : 0xaa;
+        NSString *dir = mk_tmp(), *backup = [dir stringByAppendingPathComponent:@"backup.bin"];
+        NSString *image = [dir stringByAppendingPathComponent:@"candidate.bin"];
+        NSMutableData *candidate = [NSMutableData dataWithBytes:fenv.mem length:fenv.capacity];
+        uint8_t *bytes = candidate.mutableBytes;
+        bytes[pair] = 0x12;
+        bytes[pair + 1] = 0x34;
+        UT_ASSERT([candidate writeToFile:image atomically:NO]);
+        int rc = run_flash_quiet(@[image, @"--confirm-flash", @"--chip-model", @"MX25L1605D", @"--backup", backup]);
+        UT_ASSERT_EQ_INT(rc, corrupt_rollback ? 7 : 5);
+        NSDictionary *r = load_json([backup stringByAppendingString:@".flash.json"]);
+        UT_ASSERT([r[@"backup_verified"] boolValue] && [r[@"rollback_attempted"] boolValue]);
+        UT_ASSERT(![r[@"final_verify_matched"] boolValue] && !r[@"final_readback_sha256"]);
+        UT_ASSERT_EQ_U64([r[@"sectors_verified"] unsignedIntValue], 1); /* Block check passed. */
+        UT_ASSERT_STR_CONTAINS([r[@"error"] UTF8String], "0x012004");
+        UT_ASSERT_EQ_U64(fenv.erases, 2);
+        UT_ASSERT_EQ_INT([r[@"backup_restored_verified"] boolValue], !corrupt_rollback);
+        UT_ASSERT_EQ_INT([r[@"image_unverified"] boolValue], corrupt_rollback);
+        UT_ASSERT_EQ_INT(fenv.resets, !corrupt_rollback);
+        if (corrupt_rollback) {
+            UT_ASSERT_STR_CONTAINS([r[@"rollback_error"] UTF8String], "0x012004");
+            UT_ASSERT_EQ_HEX(fenv.mem[pair], 0xbb);
+            UT_ASSERT_EQ_U64([r[@"recovery_guards"] count], 2);
+            for (NSString *path in r[@"recovery_guards"]) UT_ASSERT_EQ_INT(unlink(path.fileSystemRepresentation), 0);
+        } else {
+            UT_ASSERT_MEM_EQ(fenv.mem, [NSData dataWithContentsOfFile:backup].bytes, fenv.capacity);
+            UT_ASSERT(!r[@"recovery_guards"]);
+        }
         rm_dir(dir);
     }
 }

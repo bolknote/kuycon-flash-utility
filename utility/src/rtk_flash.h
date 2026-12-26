@@ -138,6 +138,10 @@ int rtk_flash_resolve_profile(RtkFlashSession *, const RtkFlashProbeInfo *,
                               const RtkFlashProfile *marked);
 int rtk_flash_read_region(RtkFlashSession *, uint32_t offset, uint32_t length,
                           size_t chunk, RtkFlashDataSink, void *);
+/* Compare an existing full read against an independent pass, without
+ * changing the session's authorization to restart the controller. */
+int rtk_flash_verify_reference(RtkFlashSession *, const uint8_t *image,
+                               uint32_t capacity, size_t primary_chunk);
 
 /* Must be explicitly enabled before unlock/erase/program can pass policy gate. */
 void rtk_flash_allow_writes(RtkFlashSession *, bool allow);

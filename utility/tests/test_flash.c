@@ -23,7 +23,7 @@ typedef struct {
     uint8_t *mem;
     bool *sector_locked; /* for Winbond WPS=1 */
     uint32_t capacity, erase_size;
-    bool fail_next_unlocked_status, ignore_relock, lose_erase_ack;
+    bool fail_next_unlocked_status, ignore_relock, lose_erase_ack, corrupt_sr2_lock;
     uint32_t corrupt_read_offset;
     uint32_t stuck_erase_address, disconnect_at;
     bool disconnected, replace_chip_on_stuck_read, busy_on_stuck_read;
@@ -231,7 +231,10 @@ static int nor_write(void *ctx, uint8_t reg, uint8_t val) {
                         if (enable != 0x06 && (enable != 0x50 || m->id[0] == 0xc2))
                             return -1;
                         m->sr1 = m->regs[0x64];
-                        if (two_byte) m->sr2 = m->regs[0x65];
+                        if (two_byte) {
+                            m->sr2 = m->regs[0x65];
+                            if (m->corrupt_sr2_lock) m->sr2 ^= 1;
+                        }
                         if (enable == 0x06) {
                             m->nv_sr1 = m->sr1;
                             if (two_byte) m->nv_sr2 = m->sr2;
@@ -436,6 +439,28 @@ UTEST(rcdtool, stuck_erase_completion_stops_before_page_program) {
     free(original);
     free(target);
     nor_free(&m);
+}
+
+UTEST(rcdtool, mode_loss_stops_erase_before_staging_at_launch_and_on_completion) {
+    for (unsigned poll = 1; poll <= 3; ++poll) {
+        NorMock m;
+        RtkFlashSession s;
+        UT_ASSERT_EQ_INT(open_reference_macronix(&m, &s), 0);
+        const uint32_t address = 0x12000;
+        uint8_t before = m.mem[address];
+        unsigned writes = m.writes;
+        m.mode_reads_until_loss = poll;
+        m.mode_after_loss = 0;
+        UT_ASSERT_EQ_INT(rtk_flash_erase_sector(&s, address), -1);
+        UT_ASSERT_STR_CONTAINS(s.error, "ISP mode lost");
+        if (poll == 1) UT_ASSERT_EQ_U64(m.writes, writes);
+        UT_ASSERT_EQ_U64(m.erases, poll == 3 ? 1 : 0);
+        UT_ASSERT_EQ_HEX(m.mem[address], poll == 3 ? 0xff : before);
+        UT_ASSERT_EQ_INT(s.image_unverified, poll == 3);
+        UT_ASSERT_EQ_INT(rtk_flash_finish(&s), -1);
+        UT_ASSERT(s.protection_pending && !s.reset_attempted && !m.programs);
+        nor_free(&m);
+    }
 }
 
 UTEST(rcdtool, mode_loss_stops_staging_launch_and_completion) {
@@ -864,6 +889,30 @@ UTEST(protection, interrupted_unlock_restores_status_and_detects_ignored_restore
         UT_ASSERT_EQ_HEX(m.sr1, ignored ? 0 : 0xbc);
         UT_ASSERT(s.protection_restored == !ignored);
         UT_ASSERT(s.reset_attempted == !ignored);
+        nor_free(&m);
+    }
+}
+
+UTEST(winbond, wrong_status_register_lock_blocks_unlock_or_reset) {
+    const RtkFlashProfile *profile = rtk_flash_profile("W25Q16JV-IQ");
+    for (unsigned during_unlock = 0; during_unlock <= 1; ++during_unlock) {
+        NorMock m;
+        RtkFlashSession s;
+        nor_init(&m, 0x200000, profile->jedec, 0xfc, 0x42, 0);
+        rtk_flash_init(&s, nor_io(&m));
+        UT_ASSERT_EQ_INT(rtk_flash_enter(&s), 0);
+        UT_ASSERT_EQ_INT(rtk_flash_identify(&s, NULL), 0);
+        UT_ASSERT_EQ_INT(rtk_flash_select_profile(&s, profile), 0);
+        rtk_flash_allow_writes(&s, true);
+        m.corrupt_sr2_lock = during_unlock != 0;
+        UT_ASSERT_EQ_INT(rtk_flash_unprotect(&s), during_unlock ? -1 : 0);
+        UT_ASSERT_EQ_INT(s.unlocked, !during_unlock);
+        m.corrupt_sr2_lock = true;
+        UT_ASSERT_EQ_INT(rtk_flash_finish(&s), -1);
+        UT_ASSERT_EQ_HEX(s.saved_status.sr2, 0x42);
+        UT_ASSERT_EQ_HEX(m.sr2, 0x43);
+        UT_ASSERT(!s.protection_restored && s.protection_pending && !s.reset_attempted);
+        UT_ASSERT(!m.erases && !m.programs);
         nor_free(&m);
     }
 }

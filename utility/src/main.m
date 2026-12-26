@@ -72,7 +72,7 @@ static int dump_sink(void *context, uint32_t offset, const uint8_t *data, size_t
 }
 
 static void usage(FILE *out) {
-    fputs("g32x-dump 0.1 — Kuycon G32X flash reader (macOS 13+, Intel and Apple Silicon)\n"
+    fputs("g32x-dump " G32X_VERSION " — Kuycon G32X flash reader (macOS 13+, Intel and Apple Silicon)\n"
           "\n"
           "  g32x-dump                 back up the display to a new file\n"
           "  g32x-dump list\n"
@@ -94,7 +94,7 @@ static void usage(FILE *out) {
 
 static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
     if (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "help"))) { usage(stdout); return 0; }
-    if (argc > 1 && !strcmp(argv[1], "--version")) { puts("g32x-dump 0.1"); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "--version")) { puts("g32x-dump " G32X_VERSION); return 0; }
     bool implicit_dump = argc <= 1 || argv[1][0] == '-';
     NSString *command = implicit_dump ? @"dump" : [NSString stringWithUTF8String:argv[1]];
     if (!command || ![@[@"list", @"probe", @"id", @"dump", @"recover"] containsObject:command]) {
@@ -167,14 +167,13 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
     int report_fd = -1, dump_fd = -1, lock_fd = -1;
     IOPMAssertionID display_awake = kIOPMNullAssertionID;
     IOPMAssertionID system_awake = kIOPMNullAssertionID;
-    FILE *trace = NULL;
     install_signal_handlers();
     if (report_path && (report_fd = reserve_report(report_path, report_partial)) < 0) {
         print_cli_notice(STDERR_FILENO, [NSString stringWithFormat:@"Could not create report %@: %s\n",
                                          report_path, strerror(errno)]);
         return interrupted ? 130 : 6;
     }
-    NSMutableDictionary *report = [@{@"tool_version": @"0.1", @"command": command, @"started_utc": utc_now(),
+    NSMutableDictionary *report = [@{@"tool_version": @G32X_VERSION, @"command": command, @"started_utc": utc_now(),
                                     @"i2c_address_7bit": @74, @"flash_mutation_commands_available": @NO,
                                     @"success": @NO} mutableCopy];
     Native native = {.registry_lock_fd = -1, .delay_us = delay};
@@ -198,16 +197,8 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
             check_interrupted();
             exit_code = 0;
         } else {
-            NSMutableArray *matches = [NSMutableArray new];
-            for (NSDictionary *d in inventory) {
-                if (![d[@"edid_valid"] boolValue] || ![d[@"ioav_openable"] boolValue] ||
-                    ![d[@"name"] localizedCaseInsensitiveContainsString:@"G32X"] ||
-                    ![d[@"manufacturer"] isEqualToString:@"KUY"]) continue;
-                if (service_filter && [d[@"registry_id"] unsignedLongLongValue] != service_filter) continue;
-                [matches addObject:d];
-            }
-            if (matches.count != 1) @throw @"Could not select a unique Kuycon G32X. Run list and specify --service if multiple units are connected. Use Terminal outside the sandbox.";
-            NSDictionary *target = matches[0];
+            NSDictionary *target = select_g32x(inventory, service_filter);
+            if (!target) @throw @"Could not select a unique Kuycon G32X. Run list and specify --service if multiple units are connected. Use Terminal outside the sandbox.";
             report[@"display"] = target;
             if (![command isEqualToString:@"probe"] && ![target[@"registry_path"] length])
                 @throw @"A stable connector path is required to reconnect after a reset.";
@@ -225,9 +216,8 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
             if (trace_path) {
                 int fd = reserve_file(trace_path);
                 if (fd < 0) { exit_code = 6; @throw @"Could not create a new trace file."; }
-                trace = fdopen(fd, "w");
-                if (!trace) { close(fd); exit_code = 6; @throw @"Could not open the trace file."; }
-                native.trace = trace;
+                native.trace = fdopen(fd, "w");
+                if (!native.trace) { close(fd); exit_code = 6; @throw @"Could not open the trace file."; }
             }
             if (is_dump) {
                 struct stat info;
@@ -288,13 +278,14 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
                         report[@"sfdp_read_error"] = session.error[0] ?
                             [NSString stringWithUTF8String:session.error] : @"Unreadable SFDP table";
                         if (interrupted) @throw @"Interrupted while reading SFDP.";
+                        /* Only a later, optional table may fail. An unreadable
+                         * header or BFPT leaves the array capacity uncertain. */
+                        if (!sf.raw_bfpt_len) @throw report[@"sfdp_read_error"];
                     }
-                    if (!sf_rc || (sf.supported && sf.raw_bfpt_len > 0)) {
-                        report_sfdp(report, &sf);
-                        if (sf_rc) [report removeObjectForKey:@"sfdp_tables"]; /* Partial vendor capture. */
-                        const char *error = rtk_sfdp_capacity_error(&sf, flash.capacity);
-                        if (error) @throw [NSString stringWithUTF8String:error];
-                    } else if (sf.supported) @throw report[@"sfdp_read_error"];
+                    report_sfdp(report, &sf);
+                    if (sf_rc) [report removeObjectForKey:@"sfdp_tables"];
+                    const char *error = rtk_sfdp_capacity_error(&sf, flash.capacity);
+                    if (error) @throw [NSString stringWithUTF8String:error];
                     exit_code = 5;
                     /* Compare single-byte and chosen-size reads before a full
                      * dump. This catches API framing/offset quirks that could
@@ -387,7 +378,7 @@ static int g32x_main(int argc, const char *argv[]) { @autoreleasepool {
         report[@"service_reopens_after_reset"] = @(native.service_reopens);
         if (native.last_error[0]) report[@"last_transport_error"] = [NSString stringWithUTF8String:native.last_error];
         close_partial_file(dump_fd, partial);
-        if (trace) fclose(trace);
+        finish_trace(&native, report, &exit_code);
         if (native.service) CFRelease(native.service);
         if (native.identity) CFRelease(native.identity);
         release_service_lock(&native);

@@ -4,12 +4,22 @@ SANFLAGS = -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
 COVFLAGS = -O0 -fprofile-instr-generate -fcoverage-mapping
 FRAMEWORKS = -fobjc-arc -framework Foundation -framework IOKit
 BUILD = build
+VERSION := $(shell cat VERSION)
+ifneq ($(wildcard ../.git),)
+REVISION := $(shell git rev-parse --short=12 HEAD 2>/dev/null)
+endif
+CFLAGS += -I$(BUILD)
 
-.PHONY: all test coverage clean
+.PHONY: all test coverage clean FORCE
 all: $(BUILD)/g32x-dump $(BUILD)/g32x-flash
 
 $(BUILD):
 	mkdir -p $(BUILD)
+
+# Refresh the build ID after a checkout or commit, including incremental builds.
+$(BUILD)/g32x_version.h: VERSION FORCE | $(BUILD)
+	@printf '%s\n' '#define G32X_VERSION "$(VERSION)$(if $(REVISION),+$(REVISION))"' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
 $(BUILD)/rtk_sfdp.o: src/rtk_sfdp.c src/rtk_sfdp.h | $(BUILD)
 	$(CC) $(CFLAGS) -c src/rtk_sfdp.c -o $@
@@ -39,7 +49,7 @@ $(BUILD)/test_flash_main: tests/test_flash_main.m tests/g32x_sfdp_fixture.h src/
 	$(CC) $(CFLAGS) $(SANFLAGS) $(FRAMEWORKS) -DG32X_TESTING -Isrc -Itests tests/test_flash_main.m src/rtk_flash.c src/rtk_sfdp.c -o $@
 
 $(BUILD)/test_main $(BUILD)/test_flash_main: tests/cli_host_faults.h
-$(BUILD)/g32x-dump $(BUILD)/g32x-flash $(BUILD)/test_main $(BUILD)/test_flash_main: src/cli_stdio.h
+$(BUILD)/g32x-dump $(BUILD)/g32x-flash $(BUILD)/test_main $(BUILD)/test_flash_main: src/cli_stdio.h $(BUILD)/g32x_version.h
 $(BUILD)/rtk_read.o $(BUILD)/rtk_flash.o $(BUILD)/test_core $(BUILD)/test_flash $(BUILD)/test_main $(BUILD)/test_flash_main: src/rtk_fifo.h
 
 test: $(BUILD)/g32x-dump $(BUILD)/g32x-flash $(BUILD)/test_core $(BUILD)/test_main $(BUILD)/test_flash $(BUILD)/test_flash_main

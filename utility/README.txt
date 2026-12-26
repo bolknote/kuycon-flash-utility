@@ -1,4 +1,4 @@
-g32x-dump 0.1 — Kuycon G32X flash backup for macOS
+g32x-dump and g32x-flash — Kuycon G32X firmware tools for macOS
 
 This command-line tool checks ISP access, identifies the SPI NOR flash and backs up its entire main address space. The tested G32X returned JEDEC ID C2 20 15, identifying the Macronix MX25 family and a capacity of 2,097,152 bytes. The ID alone does not identify the chip revision.
 
@@ -21,7 +21,7 @@ list enumerates external IOAV displays and their EDIDs. probe reads register 6F 
 
 The tool prevents automatic computer and display sleep during the session. Keep the display powered and connected until ISP exit finishes. If another monitor-control application interferes, close it before the next attempt.
 
-By default the utility requires one display with a valid EDID, manufacturer KUY and a name containing G32X. When multiple G32X monitors are connected, use the current service_id from list. Commands that can enter ISP or reset the controller also require the connector's IORegistry path for reconnection. Reconnection or restart can change the service_id.
+Both tools require a valid EDID with manufacturer KUY, product ID 12838 and the exact name Kuycon G32X or G32X (case insensitive). When multiple G32X monitors are connected, use the current service_id from list. Specifying --service keeps the same model checks. Commands that can enter ISP or reset the controller also require the connector's IORegistry path for reconnection. Reconnection or restart can change the service_id.
 
   ./g32x-dump dump --service 0x123456789 --output G32X-backup.bin
 
@@ -29,7 +29,7 @@ Backup verification
 
 dump reads the JEDEC ID three times. Recognized families are Winbond EF40xx, Macronix C220xx and GigaDevice C840xx with density codes 0x13 through 0x18. The G32X requires at least 2 MiB. An unknown ID or capacity stops the backup. The supplied image size is never used to guess the chip capacity.
 
-Before reading the array, the tool checks the capacity from the JEDEC ID against the SFDP basic parameter table when available. A conflicting, invalid or unrepresentable density stops the backup. Older chips with no SFDP can still be backed up using a recognized JEDEC ID.
+Before reading the array, the tool checks the capacity from the JEDEC ID against the SFDP basic parameter table. An unreadable or damaged header, an unreadable basic table or a conflicting or invalid density stops the backup. A complete header of all 00 or all FF bytes allows a JEDEC-only backup for older chips. A failure reading a later vendor table is recorded separately and preserves the capacity check.
 
 The reader checks the first 256 bytes with single-byte and block reads. By default it then reads the entire array once in blocks and once byte by byte. With --chunk 1 the bytewise pass comes first and the reference pass uses two-byte transfers. The reference pass restarts the FIFO at shifted addresses and compares every byte with the first pass saved on disk. Both hashes and the G32X and RTD2738 firmware markers are checked before publication.
 
@@ -52,6 +52,8 @@ Options
 
 The default bytewise pass over 2 MiB uses 2,097,152 individual byte transfers. Wall-clock time depends on the transport and --delay-us. A FIFO failure stops the read because the pointer may already have advanced. A new session can use a fresh filename.
 
+Both tools accept --trace for commands that communicate with the display. If the trace cannot be saved in full, the tool finishes ISP cleanup, records trace_error and returns 6 unless another error takes precedence.
+
 Cancellation and recovery
 
 Ctrl+C, SIGTERM and SIGHUP cancel a pending confirmation, an active read, list output or an offline plan. Cancellation returns exit status 130 and records the outcome in the requested JSON report. If the session entered ISP, the tool attempts to leave it. A signal received after dump publication or during cleanup is recorded as interrupted_during_cleanup and preserves the completed operation's result. An unconfirmed ISP exit takes precedence with status 7. SIGKILL, power loss and a process crash bypass that cleanup. For a monitor confirmed to be in ISP, run:
@@ -70,7 +72,9 @@ Install Xcode Command Line Tools, then run from the utility source directory:
   ./build/g32x-dump --help
   make test
 
-The binary runs without Python. The test suite uses Python 3 and a simulated monitor. It covers address boundaries, FIFO offsets, two full 2 MiB passes, file publication, locking, timeouts, cancellation and reset. The CLI tests exercise the same command entry point in a subprocess using the simulated inventory and transport.
+The tools report the version from utility/VERSION in --version, --help and the tool_version field of JSON reports. Builds from a Git checkout append the abbreviated commit ID after a plus sign.
+
+The binaries run without Python. The test suite uses Python 3 and a simulated monitor. It covers address boundaries, FIFO offsets, two full 2 MiB passes, file publication, locking, timeouts, cancellation and reset. The CLI tests exercise the same command entry point in a subprocess using the simulated inventory and transport.
 
 Exit status
 
@@ -98,15 +102,15 @@ The writer identifies the connected display and asks for confirmation in Termina
 
 Both live commands read the chip's JEDEC ID and SFDP. On the captured G32X, JEDEC C2 20 15, REMS C2 14, RES 14 and both SFDP 1.0 tables match the supported Macronix write protocol. The uniform erase command 20h covers 4096 bytes. The Macronix table reports a 2.3–3.6 V range and no software reset. The command set agrees with the documented MX25V1606F write operations. The report identifies the protocol and its source. When a different chip gives ambiguous evidence, the tool can still back up and plan. An update that requires erasing flash then needs an independently identified part supported by --chip-model. Conflicting live data stops the update.
 
-Plan from existing files without opening a display connection.
+Both live commands compare a full block read with a full bytewise read before calculating changes. A mismatch stops the operation and identifies the first differing address. To avoid the time needed for these reads, plan from existing files without opening a display connection.
 
   ./g32x-flash plan candidate.bin --from-dump backup.bin
 
-The planner checks the hash and capacity in the adjacent backup report, then decodes that report's SFDP to calculate exact erase offsets. An optional --status-report supplies a cross-check. The planner compares EDID, JEDEC ID, recorded connector paths when available, and overlapping SFDP bytes. A conflict stops the plan. Two monitors can share an EDID and JEDEC ID, and a different monitor can occupy the same connector. If the backup lacks its own geometry, the planner gives 4 KiB and 64 KiB estimates unless an independently known chip marking supplies the size.
+The planner checks both backup.bin.json and backup.bin.flash.json when present. Each must match the backup hash and capacity. The planner uses their SFDP data to calculate exact erase offsets. An optional --status-report supplies a cross-check. The planner compares each pair of reports for EDID, JEDEC ID, recorded connector paths when available, and overlapping SFDP bytes. A conflict stops the plan. Two monitors can share an EDID and JEDEC ID, and a different monitor can occupy the same connector. If the backup lacks its own geometry, the planner gives 4 KiB and 64 KiB estimates unless an independently known chip marking supplies the size.
 
 A legacy backup report containing just the basic parameter table can establish the erase size for planning. Selecting a live SFDP-capable Macronix write profile requires the matching vendor table as well. Each supplied report is checked independently for contradictory SFDP data. status_metadata_consistent replaces status_identity_matched and records whether the available backup and status metadata agreed. An offline plan from a completed fast capture reports source_dump_verified=false and may inherit a block-read error from that capture.
 
-The default plan preserves settings bank 1A. sectors_changed counts differing logical 4 KiB sectors after preservation. When the physical geometry is known, erase_offsets lists byte offsets, erase_unit_bytes gives the size of each unit and erase_bytes_planned is the total for the forward write. Use --overwrite-settings to include bank 1A.
+The default plan preserves settings bank 1A. Use --overwrite-settings to include that bank in the update. Each --preserve-range offset:length must fit inside the candidate image and align to 4 KiB boundaries. Invalid ranges stop the command before display selection. sectors_changed counts differing logical 4 KiB sectors after preservation. When the physical geometry is known, erase_offsets lists byte offsets, erase_unit_bytes gives the size of each unit and erase_bytes_planned is the total for the forward write.
 
 Both plan and flash include bank_comparison in their JSON reports. Each row in banks gives the zero-based bank index, length_bytes and three byte counts. raw_differing_bytes compares the current contents with the input file. preserved_differing_bytes counts differences covered by the settings or custom preserve ranges. effective_differing_bytes counts differences in the resulting target. The same fields at the top of bank_comparison give totals. Each bank spans 65,536 bytes, with a shorter final row for a partial bank. The erase totals account for the entire physical units that contain changes.
 
@@ -120,9 +124,11 @@ To cross-check a raw backup saved by Read Total and Save Total in RCDTool's Flas
 
 cmp exits successfully when every byte and the lengths match. For a bank breakdown, run g32x-flash plan windows-backup.bin --from-dump mac-backup.bin and inspect the raw differences.
 
-The writer always compares full bytewise and block reads, checks G32X firmware markers and reads back the published backup before it can accept an unchanged image. When an update is needed it reconfirms the chip profile, updates whole changed erase units, verifies the full merged image and restores the saved protection settings. The supported Winbond and GigaDevice profiles use volatile status writes for the temporary unlock. After an interruption, the writer waits for the flash to finish its current operation before restoring protection or checking chip identity for rollback. If protection cannot be verified, it keeps the controller in ISP.
+The writer checks G32X firmware markers and reads back the published backup before it can accept an unchanged image. When an update is needed it reconfirms the chip profile, checks ISP mode before and after each erase, updates whole changed erase units and restores the saved protection settings. Both a write and a rollback require a full block read and a full bytewise read to verify the resulting image before restart.
 
-On cancellation or a write/verification error, the writer restores potentially touched erase units from the backup. If readback disagrees for one unit, it records the failed unit, checks ISP mode, idle state and chip identity, restores any individual lock, and continues with the other touched units. A transport error, a timeout, a failed lock restoration or a changed identity stops further array operations. A successful rollback requires a full-image comparison. A controller restart requires a verified image and verified protection.
+The supported Winbond and GigaDevice profiles use volatile status writes for the temporary unlock. Verification includes the lock and complement bits in the second status register. After an interruption, the writer waits for the flash to finish its current operation before restoring protection or checking chip identity for rollback. If protection cannot be verified, it keeps the controller in ISP.
+
+On cancellation or a write/verification error, the writer restores potentially touched erase units from the backup. If readback disagrees for one unit, it records the failed unit, checks ISP mode, idle state and chip identity, restores any individual lock, and continues with the other touched units. A transport error, a timeout, a failed lock restoration or a changed identity stops further array operations. A controller restart requires a verified image and verified protection.
 
 After an unverified rollback, keep the device powered and retain the backup and JSON report for service recovery. The report includes the count and first offset of local rollback mismatches and lists any retained recovery guards. Both utilities store their device locks and recovery guards in /private/tmp regardless of TMPDIR. Before allowing a reset, they check the guards for both the connector and the monitor's EDID.
 

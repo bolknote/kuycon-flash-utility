@@ -31,6 +31,8 @@ static void install_signal_handlers(void) {
     sigaction(SIGHUP, &action, NULL);
     action.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &action, NULL);
+    /* Handle file size limits as I/O errors so ISP cleanup still runs. */
+    sigaction(SIGXFSZ, &action, NULL);
 }
 
 static void check_interrupted(void) {
@@ -123,6 +125,7 @@ static void require_stdout(NSString *message, NSString *error, int *exit_code) {
 static void print_session_diagnostics(NSDictionary *report) {
     NSMutableString *text = [NSMutableString string];
     if (report[@"error"]) [text appendFormat:@"Error: %@\n", report[@"error"]];
+    if (report[@"trace_error"]) [text appendFormat:@"%@\n", report[@"trace_error"]];
     if (report[@"cleanup_error"]) [text appendFormat:@"%@\n", report[@"cleanup_error"]];
     else if ([report[@"entry_attempted"] boolValue] && [report[@"reset_confirmed"] boolValue])
         [text appendString:@"Normal mode confirmed.\n"];

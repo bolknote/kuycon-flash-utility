@@ -673,6 +673,23 @@ UTEST(files, report_staging_reserves_the_name_and_never_replaces_a_competitor) {
     remove_dir(dir);
 }
 
+UTEST(main_flow, display_selection_requires_the_exact_product_and_model_name) {
+    reset_env();
+    NSString *path = @"IOService:/dcp0";
+    NSDictionary *other = make_display(0x1111, path, "KUY", "Kuycon G32X2", true);
+    NSMutableDictionary *wrong_product = [make_display(0x2222, path, "KUY", "Kuycon G32X", true) mutableCopy];
+    [wrong_product addEntriesFromDictionary:describe_edid(make_edid("KUY", 17777, "Kuycon G32X", 0, false, 0, NULL))];
+    for (NSDictionary *display in @[other, wrong_product]) {
+        env_inventory = @[display];
+        UT_ASSERT_EQ_INT(run_main_quiet(@[@"id"]), 3);
+        UT_ASSERT_EQ_INT(run_main_quiet(@[@"id", @"--service", display[@"service_id"]]), 3);
+        UT_ASSERT(!env.reads && !env.writes && !env.resets);
+    }
+    env_inventory = @[other, wrong_product, make_display(0x3333, path, "KUY", "G32X", true)];
+    UT_ASSERT_EQ_INT(run_main_quiet(@[@"probe"]), 0);
+    UT_ASSERT_EQ_U64(env.active_service_token, 0x3333);
+}
+
 UTEST(main_flow, load_api_display_selection_lock_and_pm_assertions) {
     reset_env();
     NSString *dir = make_temp_dir();
@@ -922,18 +939,19 @@ UTEST(main_flow, only_fast_capture_accepts_a_fault_shared_by_all_block_sizes) {
 }
 
 UTEST(main_flow, dump_checks_density_before_reading_the_array) {
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 4; ++i) {
         reset_env();
         if (i == 0) env.sfdp[0x37] = 1; /* 4 MiB SFDP vs 2 MiB JEDEC */
         if (i == 1) memcpy(env.sfdp + 0x34, (uint8_t[]){24, 0, 0, 0x80}, 4);
         if (i == 2) memset(env.sfdp, 0xff, sizeof(env.sfdp));
+        if (i == 3) env.sfdp[0] ^= 1; /* A damaged signature is not a blank response. */
         NSString *dir = make_temp_dir(), *out = [dir stringByAppendingPathComponent:@"backup.bin"];
         UT_ASSERT_EQ_INT(run_main_quiet(@[@"dump", @"--output", out]), i == 2 ? 0 : 4);
         NSDictionary *r = read_json([out stringByAppendingString:@".json"]);
         UT_ASSERT([r[@"dump_verified"] boolValue] == (i == 2));
         UT_ASSERT([NSFileManager.defaultManager fileExistsAtPath:out] == (i == 2));
         if (i != 2) {
-            UT_ASSERT_STR_CONTAINS([r[@"error"] UTF8String], "density");
+            UT_ASSERT_STR_CONTAINS([r[@"error"] UTF8String], i == 3 ? "SFDP" : "density");
             UT_ASSERT(!r[@"pass1_bytes"] && ![NSFileManager.defaultManager fileExistsAtPath:[out stringByAppendingString:@".partial"]]);
         }
         remove_dir(dir);
@@ -941,19 +959,21 @@ UTEST(main_flow, dump_checks_density_before_reading_the_array) {
 }
 
 UTEST(main_flow, partial_sfdp_capture_preserves_known_capacity_evidence) {
-    const uint32_t failures[] = {0, 0x30, 0x60, 0x60};
+    const uint32_t failures[] = {0, 0x30, 0x60, 0x60, 4, 14};
     for (unsigned i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
         reset_env();
         env.unreadable_sfdp_offset = failures[i];
-        if (i == 3) env.sfdp[0x37] = 1;
-        bool verified = i == 0 || i == 2; /* no header, or a complete consistent BFPT */
+        if (i >= 3) env.sfdp[0x37] = 1; /* The full header would expose a capacity conflict. */
+        bool verified = i == 2; /* Only a complete, consistent BFPT establishes capacity. */
         NSString *dir = make_temp_dir(), *out = [dir stringByAppendingPathComponent:@"backup.bin"];
         UT_ASSERT_EQ_INT(run_main_quiet(@[@"dump", @"--output", out]), verified ? 0 : 4);
         NSDictionary *r = read_json([out stringByAppendingString:@".json"]);
         UT_ASSERT(r[@"sfdp_read_error"] && !r[@"sfdp_tables"]);
         UT_ASSERT([r[@"dump_verified"] boolValue] == verified);
         UT_ASSERT([NSFileManager.defaultManager fileExistsAtPath:out] == verified);
-        if (i == 1) {
+        UT_ASSERT([r[@"reset_confirmed"] boolValue]);
+        if (!verified) UT_ASSERT(!r[@"pass1_bytes"]);
+        if (i == 0 || i == 1 || i >= 4) {
             UT_ASSERT(!r[@"sfdp_supported"]);
             UT_ASSERT_STR_CONTAINS([r[@"error"] UTF8String], "I2C");
         }

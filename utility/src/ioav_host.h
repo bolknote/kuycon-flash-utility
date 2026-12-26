@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "cli_stdio.h"
+#include "g32x_version.h"
 #include "host_safety.h"
 #include "rtk_fifo.h"
 #include "sfdp_report.h"
@@ -356,6 +357,21 @@ static NSArray<NSDictionary *> *displays(void) {
 #endif
 }
 
+static NSDictionary *select_g32x(NSArray<NSDictionary *> *inventory, uint64_t service_filter) {
+    NSDictionary *target = nil;
+    for (NSDictionary *display in inventory) {
+        if (service_filter && [display[@"registry_id"] unsignedLongLongValue] != service_filter) continue;
+        if (![display[@"edid_valid"] boolValue] || ![display[@"ioav_openable"] boolValue] ||
+            ![display[@"manufacturer"] isEqual:@"KUY"] || ![display[@"product_id"] isEqual:@12838])
+            continue;
+        NSString *name = [display[@"name"] uppercaseString];
+        if (![name isEqual:@"KUYCON G32X"] && ![name isEqual:@"G32X"]) continue;
+        if (target) return nil;
+        target = display;
+    }
+    return target;
+}
+
 static CFTypeRef open_display(NSDictionary *display) {
 #ifdef G32X_TESTING
     return test_open_display_fn ? test_open_display_fn(display) : NULL;
@@ -385,6 +401,7 @@ typedef struct {
     uint64_t locked_registry_id;
     useconds_t delay_us;
     FILE *trace;
+    bool trace_failed;
     uint64_t reads, writes, read_bytes, written_bytes;
     unsigned service_reopens;
     bool reset_started;
@@ -418,6 +435,21 @@ static bool open_locked_display(Native *n, NSDictionary *display) {
     return true;
 }
 
+static void flush_trace(Native *n) {
+    if (fflush(n->trace) || ferror(n->trace)) n->trace_failed = true;
+}
+
+/* Finish recovery even if the diagnostic volume filled up during a write. */
+static void finish_trace(Native *n, NSMutableDictionary *report, int *exit_code) {
+    if (!n->trace) return;
+    if (fclose(n->trace)) n->trace_failed = true;
+    n->trace = NULL;
+    if (n->trace_failed) {
+        report[@"trace_error"] = @"Could not save the complete I2C trace.";
+        if (!*exit_code) *exit_code = 6;
+    }
+}
+
 static bool reconnect_after_reset(Native *n) {
     NSDictionary *ident = (__bridge NSDictionary *)n->identity;
     NSString *path = ident[@"registry_path"];
@@ -430,22 +462,22 @@ static bool reconnect_after_reset(Native *n) {
     }
     if (matches.count != 1 || !open_locked_display(n, matches[0])) return false;
     ++n->service_reopens;
-    if (n->trace) {
+    if (n->trace && !n->trace_failed) {
         fputs("{\"event\":\"reopened_same_connector_and_edid_after_reset\"}\n", n->trace);
-        fflush(n->trace);
+        flush_trace(n);
     }
     return true;
 }
 
 static void trace_io(Native *n, const char *op, uint8_t reg, const uint8_t *data,
                      size_t length, IOReturn status) {
-    if (!n->trace) return;
+    if (!n->trace || n->trace_failed) return;
     fprintf(n->trace, "{\"ms\":%llu,\"op\":\"%s\",\"address\":74,\"register\":%u,\"length\":%zu,\"status\":\"0x%08x\",\"prefix\":\"",
             (unsigned long long)milliseconds(NULL), op, reg, length, status);
     size_t show = length < 16 ? length : 16;
     for (size_t i = 0; i < show; ++i) fprintf(n->trace, "%02x", data[i]);
     fputs("\"}\n", n->trace);
-    fflush(n->trace);
+    flush_trace(n);
 }
 
 static int native_read(void *context, uint8_t reg, uint8_t *data, size_t length) {

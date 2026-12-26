@@ -39,7 +39,7 @@ int rtk_flash_parse_sfdp(const uint8_t header[16], const uint8_t *bfpt,
     memset(out, 0, sizeof(*out));
     memcpy(out->raw_header, header, sizeof(out->raw_header));
     if (header[0] != 'S' || header[1] != 'F' || header[2] != 'D' || header[3] != 'P')
-        return 0;
+        return rtk_sfdp_header_is_blank(header) ? 0 : -1;
 
     out->supported = true;
     out->minor_rev = header[4];

@@ -581,15 +581,16 @@ int rtk_flash_read_region(RtkFlashSession *s, uint32_t offset, uint32_t length,
 }
 
 static bool protection_matches(const RtkFlashSession *s, RtkFlashStatus st, uint8_t sr1, uint8_t sr2) {
+    /* Check both CMP and the status-register lock (S8). Only CMP is cleared. */
     return ((st.sr1 ^ sr1) & s->chip.profile->sr1_mask) == 0 &&
-           (!s->chip.has_sr2 || ((st.sr2 ^ sr2) & 0x40) == 0);
+           (!s->chip.has_sr2 || ((st.sr2 ^ sr2) & 0x41) == 0);
 }
 
 int rtk_flash_unprotect(RtkFlashSession *s) {
     if (!s->entered || !s->write_enabled || !s->chip.profile || s->protection_pending)
         return fail(s, "Unlock requires an identified chip with a confirmed part marking and write permission.");
     RtkFlashStatus st;
-    if (rtk_flash_read_status(s, &st)) return -1;
+    if (wait_bits(s, 0x6f, 0x80, 0x80, 0) || rtk_flash_read_status(s, &st)) return -1;
     s->saved_status = st;
     s->status_saved = true;
     /* A NACK can follow a successful hardware operation. Arm cleanup first. */
@@ -695,7 +696,9 @@ int rtk_flash_erase_sector(RtkFlashSession *s, uint32_t addr) {
         return fail(s, "Flash must be unlocked before erasing a sector.");
     if (!s->chip.profile || (addr & (s->chip.profile->erase_size - 1u)) != 0 || addr >= s->chip.capacity)
         return fail(s, "Sector address %06X is unaligned or out of range.", addr);
-    if (check_cancel(s)) return -1;
+    /* The controller may have left ISP since the previous unit. Check before
+     * touching individual locks and again just before launching the erase. */
+    if (wait_bits(s, 0x6f, 0x80, 0x80, 0)) return -1;
 
     if (s->chip.kind == RTK_CHIP_WINBOND && s->saved_status.wps_individual_locks) {
         if (unlock_winbond_sector(s, addr)) return -1;
@@ -708,11 +711,13 @@ int rtk_flash_erase_sector(RtkFlashSession *s, uint32_t addr) {
         write_checked(s, 0x65, (uint8_t)(addr >> 8)) ||
         write_checked(s, 0x66, (uint8_t)addr) ||
         write_checked(s, 0x60, 0xb8) ||
-        write_checked(s, 0x61, 0x20)) rc = -1;
+        write_checked(s, 0x61, 0x20) ||
+        wait_bits(s, 0x6f, 0x80, 0x80, 0)) rc = -1;
     if (!rc) {
         mark_array_write(s, addr);
         if (write_checked(s, 0x60, 0xb9) ||
             wait_bits_ex(s, 0x60, 0x01, 0x00, 10000, true, NULL) ||
+            wait_bits(s, 0x6f, 0x80, 0x80, 0) ||
             write_checked(s, 0x61, 0xff))
             rc = -1;
     }
@@ -844,11 +849,26 @@ static int verify_range(RtkFlashSession *s, const uint8_t *image, uint32_t addr,
     return rc;
 }
 
+int rtk_flash_verify_reference(RtkFlashSession *s, const uint8_t *image,
+                               uint32_t capacity, size_t primary_chunk) {
+    if (!image || capacity <= RTK_REFERENCE_PREFIX || capacity != s->chip.capacity ||
+        !primary_chunk || primary_chunk > RTK_FLASH_MAX_CHUNK)
+        return fail(s, "Invalid reference read parameters.");
+    /* Change both the transfer width and the FIFO restart addresses. A block
+     * transfer fault can otherwise cancel itself on write and readback. */
+    size_t chunk = backup_reference_chunk(primary_chunk);
+    if (verify_range(s, image, 0, RTK_REFERENCE_PREFIX, chunk) ||
+        verify_range(s, image, RTK_REFERENCE_PREFIX, capacity - RTK_REFERENCE_PREFIX, chunk))
+        return -1;
+    return 0;
+}
+
 int rtk_flash_verify_image(RtkFlashSession *s, const uint8_t *image,
                            uint32_t capacity, size_t chunk) {
     if (!image || !capacity || capacity != s->chip.capacity)
         return fail(s, "Verification requires a full chip image.");
-    if (verify_range(s, image, 0, capacity, chunk)) return -1;
+    if (verify_range(s, image, 0, capacity, chunk) ||
+        rtk_flash_verify_reference(s, image, capacity, chunk)) return -1;
     s->image_unverified = false;
     return 0;
 }
